@@ -11,7 +11,7 @@
   license: ''
   dependencies: []
   compiler: {
-    version: 'v0.4.44'
+    version: 'v0.4.45'
   }
   category: ''
   ignore: []

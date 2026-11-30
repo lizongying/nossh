@@ -6,7 +6,7 @@ name: Release
 #
 # nossh 是纯 Nolang CLI（无 SDL/shim 依赖），可像普通 nolang app 一样用
 # build-nolang 在单个 ubuntu runner 上交叉编译 linux/darwin/windows 多平台。
-# 编译器版本与 package.noml / test workflow 一致：v0.4.44。
+# 编译器版本与 package.noml / test workflow 一致：v0.4.45。
 #
 # 手动触发用途：给已存在的 tag 补发/补传 assets。tag_name 取
 # inputs.tag || github.ref_name，softprops 会更新该 tag 对应的 Release。
@@ -50,7 +50,7 @@ jobs:
       - name: Build multi-platform binaries
         uses: ./.github/actions/build-nolang
         with:
-          version: '0.4.44'
+          version: '0.4.45'
           entry: nossh
           name: nossh
           targets: >-
