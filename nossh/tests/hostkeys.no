@@ -1,0 +1,97 @@
+# nossh/src/ssh/crypto
+# nossh/src/ssh/keys
+
+hex = (text str) (out []byte) {
+    out = text.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+}
+
+main-fn = () {
+    pass = 1
+    seed-a = hex('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f')
+    seed-b = hex('202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f')
+    private-a-opt = keys.make-ed25519-private(seed-a, 'fixture-a')
+    private-b-opt = keys.make-ed25519-private(seed-b, 'fixture-b')
+    private-a keys.private-key
+    private-b keys.private-key
+    private-a-opt: {
+        ok -> private-a = it
+
+        -> pass = 0
+    }
+    private-b-opt: {
+        ok -> private-b = it
+
+        -> pass = 0
+    }
+    public-a-opt = keys.decode-public(private-a.public-blob)
+    public-b-opt = keys.decode-public(private-b.public-blob)
+    public-a keys.public-key
+    public-b keys.public-key
+    public-a-opt: {
+        ok -> public-a = it
+
+        -> pass = 0
+    }
+    public-b-opt: {
+        ok -> public-b = it
+
+        -> pass = 0
+    }
+
+    encoded = base64.encode-std(public-a.blob)
+    suffix = ' ssh-ed25519 ' - encoded
+    plain = 'example.test' - suffix
+    keys.verify-known-host(public-a, plain, 'example.test', 22) == 1 -> pass = pass
+    keys.verify-known-host(public-a, plain, 'example.test', 22) != 1 -> pass = 0
+    keys.verify-known-host(public-a, plain, 'other.test', 22) == 0 -> pass = pass
+    keys.verify-known-host(public-a, plain, 'other.test', 22) != 0 -> pass = 0
+    keys.verify-known-host(public-b, plain, 'example.test', 22) == -1 -> pass = pass
+    keys.verify-known-host(public-b, plain, 'example.test', 22) != -1 -> pass = 0
+
+    wildcard = '*.example.test' - suffix
+    keys.verify-known-host(public-a, wildcard, 'node.example.test', 22) == 1 -> pass = pass
+    keys.verify-known-host(public-a, wildcard, 'node.example.test', 22) != 1 -> pass = 0
+    keys.verify-known-host(public-a, wildcard, 'example.test', 22) == 0 -> pass = pass
+    keys.verify-known-host(public-a, wildcard, 'example.test', 22) != 0 -> pass = 0
+
+    negated = '*.example.test,!node.example.test' - suffix
+    keys.verify-known-host(public-a, negated, 'node.example.test', 22) == 0 -> pass = pass
+    keys.verify-known-host(public-a, negated, 'node.example.test', 22) != 0 -> pass = 0
+    keys.verify-known-host(public-a, negated, 'other.example.test', 22) == 1 -> pass = pass
+    keys.verify-known-host(public-a, negated, 'other.example.test', 22) != 1 -> pass = 0
+
+    hashed = '|1|MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=|oVIAzEMaSWr4P0e4PY7a3XviqTQ=' - suffix
+    keys.verify-known-host(public-a, hashed, 'example.test', 22) == 1 -> pass = pass
+    keys.verify-known-host(public-a, hashed, 'example.test', 22) != 1 -> pass = 0
+    keys.verify-known-host(public-a, hashed, 'other.test', 22) == 0 -> pass = pass
+    keys.verify-known-host(public-a, hashed, 'other.test', 22) != 0 -> pass = 0
+
+    nondefault = '[example.test]:2222' - suffix
+    keys.verify-known-host(public-a, nondefault, 'example.test', 2222) == 1 -> pass = pass
+    keys.verify-known-host(public-a, nondefault, 'example.test', 2222) != 1 -> pass = 0
+    keys.verify-known-host(public-a, nondefault, 'example.test', 22) == 0 -> pass = pass
+    keys.verify-known-host(public-a, nondefault, 'example.test', 22) != 0 -> pass = 0
+
+    marker = '@cert-authority example.test' - suffix
+    keys.verify-known-host(public-a, marker, 'example.test', 22) == 0 -> pass = pass
+    keys.verify-known-host(public-a, marker, 'example.test', 22) != 0 -> pass = 0
+
+    authorized-opt = keys.parse-authorized-key(keys.authorized-key-line(public-a, 'fixture'))
+    authorized keys.public-key
+    authorized-opt: {
+        ok -> authorized = it
+
+        -> pass = 0
+    }
+    crypto.constant-time-eq(authorized.blob, public-a.blob) -> pass = pass
+    crypto.constant-time-eq(authorized.blob, public-a.blob) == false -> pass = 0
+
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

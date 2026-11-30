@@ -1,0 +1,147 @@
+# nossh/src/ssh/crypto
+# nossh/src/ssh/keys
+# nossh/src/ssh/wire
+
+hex = (text str) (out []byte) {
+    out = text.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+}
+
+repeat-byte = (value byte, count i64) (out []byte) {
+    out = with-cap(count)
+    i <- [0..count): {
+        out.push(value)
+    }
+}
+
+main-fn = () {
+    pass = 1
+
+    scalar-a = hex('77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a')
+    scalar-b = hex('5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb')
+    public-b = hex('de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f')
+    x25519.x25519-scalarmult-base-bytes(scalar-a).to-hex-lower() == '8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a' -> pass = pass
+    x25519.x25519-scalarmult-base-bytes(scalar-a).to-hex-lower() != '8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a' -> pass = 0
+    x25519.x25519-scalarmult-bytes(scalar-a, public-b).to-hex-lower() == '4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742' -> pass = pass
+    x25519.x25519-scalarmult-bytes(scalar-a, public-b).to-hex-lower() != '4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742' -> pass = 0
+
+    seed = hex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60')
+    seed-array = crypto.to-array32(seed): {
+        ok -> it
+
+        -> [
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+    }
+    public = ed25519.ed25519-publickey(seed-array)
+    keys.fixed32-to-bytes(public).to-hex-lower() == 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a' -> pass = pass
+    keys.fixed32-to-bytes(public).to-hex-lower() != 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a' -> pass = 0
+    empty []byte = []
+    signature = ed25519.ed25519-sign(seed-array, empty)
+    expected-signature = hex('e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155' - '5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b')
+    crypto.constant-time-eq(keys.fixed64-to-bytes(signature), expected-signature) -> pass = pass
+    crypto.constant-time-eq(keys.fixed64-to-bytes(signature), expected-signature) == false -> pass = 0
+    ed25519.ed25519-verify(public, empty, signature) == 1 -> pass = pass
+    ed25519.ed25519-verify(public, empty, signature) != 1 -> pass = 0
+
+    gcm-key = hex('00000000000000000000000000000000')
+    gcm-iv = hex('000000000000000000000000')
+    zero16 = hex('00000000000000000000000000000000')
+    gcm-sealed-opt = crypto.gcm-seal(gcm-key, gcm-iv, empty, zero16)
+    gcm-sealed = gcm-sealed-opt: {
+        ok -> it
+
+        -> []
+    }
+    gcm-sealed.to-hex-lower() == '0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf' -> pass = pass
+    gcm-sealed.to-hex-lower() != '0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf' -> pass = 0
+    gcm-opened-opt = crypto.gcm-open(gcm-key, gcm-iv, empty, gcm-sealed)
+    gcm-opened = gcm-opened-opt: {
+        ok -> it
+
+        -> []
+    }
+    crypto.constant-time-eq(gcm-opened, zero16) -> pass = pass
+    crypto.constant-time-eq(gcm-opened, zero16) == false -> pass = 0
+    gcm-bad-opt = crypto.gcm-open(gcm-key, gcm-iv, empty, gcm-sealed.slice(0, 31))
+    gcm-bad-opt: {
+        ok -> pass = 0
+
+        err -> pass = pass
+
+        nil -> pass = pass
+    }
+
+    hkdf-salt = hex('000102030405060708090a0b0c')
+    hkdf-ikm = repeat-byte(11, 22)
+    hkdf-info = hex('f0f1f2f3f4f5f6f7f8f9')
+    hkdf-ikm.len() == 22 -> pass = pass
+    hkdf-ikm.len() != 22 -> pass = 0
+    prk = crypto.hkdf-extract-sha256(hkdf-salt, hkdf-ikm)
+    keys.fixed32-to-bytes(prk).to-hex-lower() == '077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5' -> pass = pass
+    keys.fixed32-to-bytes(prk).to-hex-lower() != '077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5' -> pass = 0
+    okm = crypto.hkdf-expand-sha256(keys.fixed32-to-bytes(prk), hkdf-info, 42)
+    okm.to-hex-lower() == '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf' - '34007208d5b887185865' -> pass = pass
+    okm.to-hex-lower() != '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf' - '34007208d5b887185865' -> pass = 0
+
+    hmac-key = repeat-byte(11, 20)
+    hmac-key.len() == 20 -> pass = pass
+    hmac-key.len() != 20 -> pass = 0
+    hmac-value = hmac.hmac-sha256(hmac-key, 'Hi There'.to-bytes())
+    keys.fixed32-to-bytes(hmac-value).to-hex-lower() == 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7' -> pass = pass
+    keys.fixed32-to-bytes(hmac-value).to-hex-lower() != 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7' -> pass = 0
+
+    canonical []byte = with-cap(8)
+    canonical = wire.write-mpint(canonical, hex('80'))
+    canonical.to-hex-lower() == '000000020080' -> pass = pass
+    canonical.to-hex-lower() != '000000020080' -> pass = 0
+    decoded-opt, decoded-pos = wire.read-mpint(canonical, 0)
+    decoded = decoded-opt: {
+        ok -> it
+
+        -> []
+    }
+    decoded.to-hex-lower() == '80' -> pass = pass
+    decoded.to-hex-lower() != '80' -> pass = 0
+    decoded-pos == canonical.len() -> pass = pass
+    decoded-pos != canonical.len() -> pass = 0
+    noncanonical = hex('000000020001')
+    rejected-opt, rejected-pos = wire.read-mpint(noncanonical, 0)
+    rejected-opt: {
+        ok -> pass = 0
+
+        err -> pass = pass
+
+        nil -> pass = pass
+    }
+    rejected-pos == noncanonical.len() -> pass = pass
+    rejected-pos != noncanonical.len() -> pass = 0
+
+    zero-random = random.random-bytes(0)
+    zero-random: {
+        ok -> pass = 0
+
+        err -> pass = pass
+
+        nil -> pass = pass
+    }
+    large-random = random.random-bytes(8193)
+    large-random: {
+        ok -> pass = 0
+
+        err -> pass = pass
+
+        nil -> pass = pass
+    }
+
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

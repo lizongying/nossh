@@ -1,0 +1,292 @@
+# nossh/src/ssh/algorithms
+# nossh/src/ssh/crypto
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+# nossh/src/ssh/wire
+
+negotiate-forwarded = (peer transport.kex-offer, role bool) (out ?transport.negotiated) {
+    out = transport.negotiate(peer, role)
+}
+
+main-fn = () {
+    pass = 1
+    init-opt = transport.kex-init-payload(true)
+    init-payload []byte = []
+    init-opt: {
+        ok -> {
+            init-payload = it
+            _
+        }
+
+        -> pass = 0
+    }
+    offer-opt = transport.parse-kexinit(init-payload)
+    offer transport.kex-offer
+    offer-opt: {
+        ok -> {
+            offer = it
+            _
+        }
+
+        -> pass = 0
+    }
+    server-init-opt = transport.kex-init-payload(false)
+    server-init-payload []byte = []
+    server-init-opt: {
+        ok -> {
+            server-init-payload = it
+            _
+        }
+
+        -> pass = 0
+    }
+    server-peer-opt = transport.parse-kexinit(server-init-payload)
+    server-peer transport.kex-offer
+    server-peer-opt: {
+        ok -> {
+            server-peer = it
+            _
+        }
+
+        -> pass = 0
+    }
+    negotiated-opt = transport.negotiate(server-peer, true)
+    selected transport.negotiated
+    negotiated-opt: {
+        ok -> {
+            selected = it
+            _
+        }
+
+        -> pass = 0
+    }
+    selected.kex == 'curve25519-sha256' -> pass = pass
+    selected.kex != 'curve25519-sha256' -> pass = 0
+    selected.host-key == 'ssh-ed25519' -> pass = pass
+    selected.host-key != 'ssh-ed25519' -> pass = 0
+    selected.cipher-c2s == 'aes128-gcm@openssh.com' -> pass = pass
+    selected.cipher-c2s != 'aes128-gcm@openssh.com' -> pass = 0
+    selected.compression == 'none' -> pass = pass
+    selected.compression != 'none' -> pass = 0
+    selected.strict -> pass = pass
+    selected.strict == false -> pass = 0
+    selected.ext-info-c -> pass = pass
+    selected.ext-info-c == false -> pass = 0
+    offer.mac-c2s == algorithms.MACS -> pass = pass
+    offer.mac-c2s != algorithms.MACS -> pass = 0
+    print('TRANSPORT-NEG ' - pass.to-str() - ' ' - selected.kex - ' ' - selected.host-key - ' ' - selected.cipher-c2s - ' ' - selected.compression - ' strict=' - selected.strict.to-str() - ' extc=' - selected.ext-info-c.to-str())
+
+    server-offer = offer
+    server-opt = transport.negotiate(server-offer, false)
+    server-selected transport.negotiated
+    server-opt: {
+        ok -> server-selected = it
+
+        -> pass = 0
+    }
+    server-selected.kex == 'curve25519-sha256' -> pass = pass
+    server-selected.kex != 'curve25519-sha256' -> pass = 0
+    server-selected.strict -> pass = pass
+    server-selected.strict == false -> pass = 0
+    server-selected.ext-info-c -> pass = pass
+    server-selected.ext-info-c == false -> pass = 0
+    server-selected.ext-info-s -> pass = pass
+    server-selected.ext-info-s == false -> pass = 0
+
+    server-offer.kex = 'curve25519-sha256@libssh.org,curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com'
+    server-offer.cipher-c2s = 'aes256-gcm@openssh.com,aes128-gcm@openssh.com'
+    server-offer.cipher-s2c = 'aes256-gcm@openssh.com,aes128-gcm@openssh.com'
+    preference-opt = transport.negotiate(server-offer, false)
+    preference transport.negotiated
+    preference-opt: {
+        ok -> preference = it
+
+        -> pass = 0
+    }
+    preference.kex == 'curve25519-sha256@libssh.org' -> pass = pass
+    preference.kex != 'curve25519-sha256@libssh.org' -> pass = 0
+    preference.cipher-c2s == 'aes256-gcm@openssh.com' -> pass = pass
+    preference.cipher-c2s != 'aes256-gcm@openssh.com' -> pass = 0
+    print('TRANSPORT-PREF ' - pass.to-str())
+
+    client-preference = server-peer
+    client-preference.kex = 'curve25519-sha256@libssh.org,curve25519-sha256,ext-info-s,kex-strict-s-v00@openssh.com'
+    client-preference.host-keys = 'ecdsa-sha2-nistp256,ssh-ed25519'
+    client-preference.cipher-c2s = 'aes256-gcm@openssh.com,aes128-gcm@openssh.com'
+    client-preference.cipher-s2c = 'aes256-gcm@openssh.com,aes128-gcm@openssh.com'
+    client-preference.mac-c2s = 'hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com'
+    client-preference.mac-s2c = 'hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com'
+    client-preference-opt = transport.negotiate(client-preference, true)
+    client-preference-selected transport.negotiated
+    client-preference-opt: {
+        ok -> client-preference-selected = it
+
+        -> pass = 0
+    }
+    client-preference-selected.kex == 'curve25519-sha256' -> pass = pass
+    client-preference-selected.kex != 'curve25519-sha256' -> pass = 0
+    client-preference-selected.host-key == 'ssh-ed25519' -> pass = pass
+    client-preference-selected.host-key != 'ssh-ed25519' -> pass = 0
+    client-preference-selected.cipher-c2s == 'aes128-gcm@openssh.com' -> pass = pass
+    client-preference-selected.cipher-c2s != 'aes128-gcm@openssh.com' -> pass = 0
+    client-preference-selected.mac-c2s == 'hmac-sha2-256-etm@openssh.com' -> pass = pass
+    client-preference-selected.mac-c2s != 'hmac-sha2-256-etm@openssh.com' -> pass = 0
+    print('TRANSPORT-CLIENT-PREF ' - pass.to-str())
+
+    algorithms.has-name('ssh-ed25519,rsa-sha2-512', 'ssh-ed25519-cert-v01@openssh.com') == false -> pass = pass
+    algorithms.has-name('ssh-ed25519,rsa-sha2-512', 'ssh-ed25519-cert-v01@openssh.com') -> pass = 0
+    algorithms.choose('ssh-ed25519-cert-v01@openssh.com,ssh-ed25519', 'ssh-ed25519,rsa-sha2-512', '') == 'ssh-ed25519' -> pass = pass
+    algorithms.choose('ssh-ed25519-cert-v01@openssh.com,ssh-ed25519', 'ssh-ed25519,rsa-sha2-512', '') != 'ssh-ed25519' -> pass = 0
+    cert-offer = server-peer
+    cert-offer.host-keys = 'ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512'
+    cert-opt = transport.negotiate(cert-offer, false)
+    cert-selected transport.negotiated
+    cert-opt: {
+        ok -> cert-selected = it
+
+        -> pass = 0
+    }
+    cert-selected.host-key == 'ssh-ed25519' -> pass = pass
+    cert-selected.host-key != 'ssh-ed25519' -> pass = 0
+    print('TRANSPORT-EXACT-NAMES ' - pass.to-str())
+
+    open-init []byte = with-cap(2048)
+    open-init.push(20)
+    i <- [0..16): {
+        open-init.push(0)
+    }
+    open-init = wire.write-string(open-init, 'mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com')
+    open-init = wire.write-string(open-init, 'ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,webauthn-sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256')
+    open-init = wire.write-string(open-init, 'chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr')
+    open-init = wire.write-string(open-init, 'chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr')
+    open-init = wire.write-string(open-init, 'umac-64-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,hmac-sha2-256,hmac-sha2-512')
+    open-init = wire.write-string(open-init, 'umac-64-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,hmac-sha2-256,hmac-sha2-512')
+    open-init = wire.write-string(open-init, 'none,zlib@openssh.com')
+    open-init = wire.write-string(open-init, 'none,zlib@openssh.com')
+    open-init = wire.write-string(open-init, '')
+    open-init = wire.write-string(open-init, '')
+    open-init.push(0)
+    open-init = wire.write-u32(open-init, 0)
+    open-offer-opt = transport.parse-kexinit(open-init)
+    open-offer transport.kex-offer
+    open-offer-opt: {
+        ok -> open-offer = it
+
+        -> pass = 0
+    }
+    open-server-role = false
+    open-selected-opt = negotiate-forwarded(open-offer, open-server-role)
+    open-selected transport.negotiated
+    open-selected-opt: {
+        ok -> open-selected = it
+
+        -> pass = 0
+    }
+    open-selected.host-key == 'ssh-ed25519' -> pass = pass
+    open-selected.host-key != 'ssh-ed25519' -> pass = 0
+    open-selected.cipher-c2s == 'aes128-gcm@openssh.com' -> pass = pass
+    open-selected.cipher-c2s != 'aes128-gcm@openssh.com' -> pass = 0
+    print('TRANSPORT-OPENSSH-OFFER ' - pass.to-str() - ' ' - open-selected.host-key - ' ' - open-selected.cipher-c2s)
+
+    fd-a, fd-b, pair-ok = posix.socket-pair()
+    pair-ok -> pass = pass
+    ! pair-ok -> pass = 0
+    pair-ok -> {
+        identification []byte = 'SSH-2.0-nossh_test'.to-bytes()
+        identification.push(13)
+        identification.push(10)
+        write-ok = posix.write-all(fd-b.to-i32(), identification, 1000)
+        write-ok -> pass = pass
+        ! write-ok -> pass = 0
+        line-opt = posix.read-line(fd-a.to-i32(), 255, 1000)
+        line = line-opt: {
+            ok -> it
+
+            -> {
+                pass = 0
+                []
+            }
+        }
+        crypto.constant-time-eq(line, identification.slice(0, limits.sub-i64(identification.len(), 2))) -> pass = pass
+        crypto.constant-time-eq(line, identification.slice(0, limits.sub-i64(identification.len(), 2))) == false -> pass = 0
+
+        left = transport.init(fd-a.to-i32(), true)
+        right = transport.init(fd-b.to-i32(), false)
+        packet []byte = with-cap(8)
+        packet.push(2)
+        packet = wire.write-string(packet, 'transport-test')
+        left = transport.send-packet(left, packet)
+        left.status == 0 -> pass = pass
+        left.status != 0 -> pass = 0
+        right = transport.recv-packet(right)
+        right.status == 0 -> pass = pass
+        right.status != 0 -> pass = 0
+        crypto.constant-time-eq(right.payload, packet) -> pass = pass
+        crypto.constant-time-eq(right.payload, packet) == false -> pass = 0
+        left.send-seq == 1 -> pass = pass
+        left.send-seq != 1 -> pass = 0
+        right.recv-seq == 1 -> pass = pass
+        right.recv-seq != 1 -> pass = 0
+        print('TRANSPORT-PLAIN ' - pass.to-str() - ' ls=' - left.status.to-str() - ' rs=' - right.status.to-str() - ' le=' - left.last-error - ' re=' - right.last-error - ' lp=' - left.payload.len().to-str() - ' rp=' - right.payload.len().to-str())
+
+        key []byte = with-len(16)
+        key.fill(7)
+        iv []byte = with-len(12)
+        iv.fill(9)
+        left = transport.set-out-keys(left, 'aes128-gcm@openssh.com', key, iv, [], [])
+        right = transport.set-in-keys(right, 'aes128-gcm@openssh.com', key, iv, [], [])
+        left.status == 0 && right.status == 0 -> pass = pass
+        left.status != 0 || right.status != 0 -> pass = 0
+        left = transport.send-packet(left, packet)
+        right = transport.recv-packet(right)
+        left.status == 0 && right.status == 0 -> pass = pass
+        left.status != 0 || right.status != 0 -> pass = 0
+        crypto.constant-time-eq(right.payload, packet) -> pass = pass
+        crypto.constant-time-eq(right.payload, packet) == false -> pass = 0
+        print('TRANSPORT-GCM ' - pass.to-str() - ' ' - left.last-error - ' ' - right.last-error)
+
+        mac []byte = with-len(32)
+        mac.fill(11)
+        counter []byte = with-len(16)
+        counter.fill(3)
+        left = transport.set-out-keys(left, 'aes128-ctr', key, counter, mac, counter)
+        right = transport.set-in-keys(right, 'aes128-ctr', key, counter, mac, counter)
+        left = transport.send-packet(left, packet)
+        right = transport.recv-packet(right)
+        left.status == 0 && right.status == 0 -> pass = pass
+        left.status != 0 || right.status != 0 -> pass = 0
+        crypto.constant-time-eq(right.payload, packet) -> pass = pass
+        crypto.constant-time-eq(right.payload, packet) == false -> pass = 0
+        print('TRANSPORT-CTR ' - pass.to-str() - ' ' - left.last-error - ' ' - right.last-error)
+
+        left = transport.send-newkeys(left)
+        right = transport.recv-packet(right)
+        right = transport.accept-newkeys(right)
+        left.status == 0 && right.status == 0 -> pass = pass
+        left.status != 0 || right.status != 0 -> pass = 0
+        left.send-seq == 2 -> pass = pass
+        left.send-seq != 2 -> pass = 0
+        right.recv-seq == 2 -> pass = pass
+        right.recv-seq != 2 -> pass = 0
+        replacement-key []byte = with-len(16)
+        replacement-key.fill(8)
+        replacement-counter []byte = with-len(16)
+        replacement-counter.fill(4)
+        replacement-mac []byte = with-len(32)
+        replacement-mac.fill(12)
+        left = transport.set-out-keys(left, 'aes128-ctr', replacement-key, replacement-counter, replacement-mac, replacement-counter)
+        right = transport.set-in-keys(right, 'aes128-ctr', replacement-key, replacement-counter, replacement-mac, replacement-counter)
+        left.send-seq == 0 -> pass = pass
+        left.send-seq != 0 -> pass = 0
+        right.recv-seq == 0 -> pass = pass
+        right.recv-seq != 0 -> pass = 0
+        print('TRANSPORT-NEWKEYS ' - pass.to-str() - ' ' - left.last-error - ' ' - right.last-error)
+        left.leave()
+        right.leave()
+    }
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

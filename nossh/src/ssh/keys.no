@@ -1,0 +1,1878 @@
+# nossh/src/ssh/blowfish
+# nossh/src/ssh/crypto
+# nossh/src/ssh/limits
+# nossh/src/ssh/random
+# nossh/src/ssh/wire
+
+; OpenSSH key blobs, signatures, private-key parsing, and host-key policy
+BASE64-TABLE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+SHA256-DIGEST-INFO [19]byte = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+    0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+]
+SHA512-DIGEST-INFO [19]byte = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+    0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
+]
+
+public-key {
+    algorithm str
+    blob []byte
+    ed-public []byte
+    rsa-exponent []byte
+    rsa-modulus []byte
+    ec-curve str
+    ec-point []byte
+}
+
+private-key {
+    algorithm str
+    public-blob []byte
+    seed []byte
+    rsa-modulus []byte
+    rsa-exponent []byte
+    rsa-private []byte
+    rsa-p []byte
+    rsa-q []byte
+    rsa-iqmp []byte
+    ec-private []byte
+    ec-public []byte
+    comment str
+}
+
+private-key {
+    leave
+}
+
+private-key.leave = () {
+    .seed.fill(0)
+    .rsa-private.fill(0)
+    .rsa-p.fill(0)
+    .rsa-q.fill(0)
+    .rsa-iqmp.fill(0)
+    .ec-private.fill(0)
+}
+
+encode-ed25519-public = (public []byte) (out ?[]byte) {
+    out = err('keys: invalid Ed25519 public key')
+    public.len() != 32 -> return
+    data []byte = with-cap(51)
+    data = wire.write-string(data, 'ssh-ed25519')
+    data = wire.write-bytes(data, public)
+    out = data
+}
+
+encode-rsa-public = (exponent []byte, modulus []byte) (out ?[]byte) {
+    out = err('keys: invalid RSA public key')
+    exponent.len() == 0 || modulus.len() == 0 -> return
+    exponent.len() > MAX-MPINT || modulus.len() > MAX-MPINT -> return
+    data []byte = with-cap(limits.add-i64(limits.add-i64(exponent.len(), modulus.len()), 32))
+    data = wire.write-string(data, 'ssh-rsa')
+    data = wire.write-mpint(data, exponent)
+    data = wire.write-mpint(data, modulus)
+    out = data
+}
+
+encode-ecdsa-public = (point []byte) (out ?[]byte) {
+    out = err('keys: invalid P-256 public key')
+    point.len() != 65 -> return
+    first = point[0]: {
+        ok -> it
+
+        -> 0
+    }
+    first != 4 -> return
+    data []byte = with-cap(104)
+    data = wire.write-string(data, 'ecdsa-sha2-nistp256')
+    data = wire.write-string(data, 'nistp256')
+    data = wire.write-bytes(data, point)
+    out = data
+}
+
+decode-public = (blob []byte) (out ?public-key) {
+    out = err('keys: invalid public key blob')
+    blob.len() > MAX-STRING -> return
+    pos = 0
+    algorithm-opt, pos = wire.read-string(blob, pos, 64)
+    algorithm = algorithm-opt: {
+        ok -> it
+
+        -> return
+    }
+    key public-key
+    key.algorithm = algorithm
+    key.blob = own-bytes(blob)
+    algorithm == 'ssh-ed25519' -> {
+        public-opt, pos = wire.read-bytes(blob, pos, 32)
+        public = public-opt: {
+            ok -> it
+
+            -> return
+        }
+        public.len() != 32 -> return
+        key.ed-public = public
+    }
+    algorithm == 'ssh-rsa' -> {
+        exponent-opt, pos = wire.read-mpint(blob, pos)
+        exponent = exponent-opt: {
+            ok -> it
+
+            -> return
+        }
+        modulus-opt, pos = wire.read-mpint(blob, pos)
+        modulus = modulus-opt: {
+            ok -> it
+
+            -> return
+        }
+        exponent.len() == 0 || modulus.len() == 0 -> return
+        key.rsa-exponent = exponent
+        key.rsa-modulus = modulus
+    }
+    algorithm == 'ecdsa-sha2-nistp256' -> {
+        curve-opt, pos = wire.read-string(blob, pos, 32)
+        curve = curve-opt: {
+            ok -> it
+
+            -> return
+        }
+        curve != 'nistp256' -> return
+        point-opt, pos = wire.read-bytes(blob, pos, 65)
+        point = point-opt: {
+            ok -> it
+
+            -> return
+        }
+        point.len() != 65 -> return
+        first = point[0]: {
+            ok -> it
+
+            -> 0
+        }
+        first != 4 -> return
+        key.ec-curve = curve
+        key.ec-point = point
+    }
+    algorithm != 'ssh-ed25519' && algorithm != 'ssh-rsa' && algorithm != 'ecdsa-sha2-nistp256' -> return
+    pos != blob.len() -> return
+    out = key
+}
+
+fingerprint = (key public-key) (out str) {
+    digest [32]byte = sha256.sha256(key.blob)
+    encoded = base64.encode-std(fixed32-to-bytes(digest))
+    out = 'SHA256:' - encoded.replace-str('=', '')
+}
+
+authorized-key-line = (key public-key, comment str) (out str) {
+    out = key.algorithm - ' ' - base64.encode-std(key.blob)
+    comment.len() > 0 -> out = out - ' ' - comment
+}
+
+parse-authorized-key = (line str) (out ?public-key) {
+    out = err('keys: invalid authorized_keys line')
+    fields = line.trim().fields()
+    i <- [0..fields.len()): {
+        algorithm-opt = fields[i]
+        algorithm = algorithm-opt: {
+            ok -> it
+
+            -> continue
+        }
+        algorithm == 'ssh-ed25519' || algorithm == 'ssh-rsa' || algorithm == 'ecdsa-sha2-nistp256' -> {
+            encoded-opt = fields[limits.add-i64(i, 1)]
+            encoded = encoded-opt: {
+                ok -> it
+
+                -> continue
+            }
+            blob-opt = base64.decode(encoded, BASE64-TABLE)
+            blob = blob-opt: {
+                ok -> it
+
+                -> continue
+            }
+            decoded = decode-public(blob)
+            decoded: {
+                ok -> {
+                    it.algorithm == algorithm -> {
+                        out = it
+                        return
+                    }
+                }
+
+                -> _
+            }
+        }
+    }
+}
+
+generate-ed25519 = () (out ?private-key) {
+    out = err('keys: entropy unavailable')
+    seed-opt = random.random-bytes(32)
+    seed = seed-opt: {
+        ok -> it
+
+        -> return
+    }
+    seed-array-opt = crypto.to-array32(seed)
+    seed-array = seed-array-opt: {
+        ok -> it
+
+        -> return
+    }
+    public-array = ed25519.ed25519-publickey(seed-array)
+    public = fixed32-to-bytes(public-array)
+    blob-opt = encode-ed25519-public(public)
+    blob = blob-opt: {
+        ok -> it
+
+        -> return
+    }
+    key private-key
+    key.algorithm = 'ssh-ed25519'
+    key.public-blob = blob
+    key.seed = seed
+    out = key
+}
+
+signature-blob = (algorithm str, signature []byte) (out []byte) {
+    out = with-cap(limits.add-i64(signature.len(), 64))
+    out = wire.write-string(out, algorithm)
+    out = wire.write-bytes(out, signature)
+}
+
+sign-ed25519 = (seed []byte, message []byte) (out ?[]byte) {
+    out = err('keys: invalid Ed25519 seed')
+    seed.len() != 32 -> return
+    seed-array-opt = crypto.to-array32(seed)
+    seed-array = seed-array-opt: {
+        ok -> it
+
+        -> return
+    }
+    signature = ed25519.ed25519-sign(seed-array, message)
+    out = signature-blob('ssh-ed25519', fixed64-to-bytes(signature))
+}
+
+left-pad = (data []byte, size i64) (out []byte) {
+    out = with-cap(size)
+    data.len() > size -> return
+    i <- [0..limits.sub-i64(size, data.len())): {
+        out.push(0)
+    }
+    i <- data: {
+        out.push(i)
+    }
+}
+
+pkcs1-encoded-message = (digest []byte, info []byte, size i64) (out ?[]byte) {
+    out = err('keys: RSA modulus too short')
+    padding = limits.sub-i64(limits.sub-i64(size, digest.len()), limits.add-i64(info.len(), 3))
+    padding < 8 -> return
+    data []byte = with-cap(size)
+    data.push(0)
+    data.push(1)
+    i <- [0..padding): {
+        data.push(255)
+    }
+    data.push(0)
+    data = append-copy(data, info)
+    data = append-copy(data, digest)
+    data.len() != size -> return
+    out = data
+}
+
+rsa-sign = (modulus []byte, private []byte, digest-name str, message []byte) (out ?[]byte) {
+    out = err('keys: unsupported RSA digest')
+    modulus.len() == 0 || private.len() == 0 -> return
+    digest []byte = []
+    info []byte = []
+    digest-name == 'sha256' -> {
+        hash256 [32]byte = sha256.sha256(message)
+        digest = fixed32-to-bytes(hash256)
+        info = fixed19-to-bytes(SHA256-DIGEST-INFO)
+    }
+    digest-name == 'sha512' -> {
+        hash512 [64]byte = sha512.sha512(message)
+        digest = fixed64-to-bytes(hash512)
+        info = fixed19-to-bytes(SHA512-DIGEST-INFO)
+    }
+    digest.len() == 0 -> return
+    encoded-opt = pkcs1-encoded-message(digest, info, modulus.len())
+    encoded = encoded-opt: {
+        ok -> it
+
+        -> return
+    }
+    signature = rsa.rsa-decrypt-bytes(encoded, private, modulus)
+    signature.len() > modulus.len() -> return
+    algorithm = 'rsa-sha2-512'
+    digest-name == 'sha256' -> algorithm = 'rsa-sha2-256'
+    out = signature-blob(algorithm, left-pad(signature, modulus.len()))
+}
+
+rsa-verify = (modulus []byte, exponent []byte, digest-name str, message []byte, signature []byte) (ok bool) {
+    ok = false
+    digest []byte = []
+    info []byte = []
+    digest-name == 'sha256' -> {
+        hash256 [32]byte = sha256.sha256(message)
+        digest = fixed32-to-bytes(hash256)
+        info = fixed19-to-bytes(SHA256-DIGEST-INFO)
+    }
+    digest-name == 'sha512' -> {
+        hash512 [64]byte = sha512.sha512(message)
+        digest = fixed64-to-bytes(hash512)
+        info = fixed19-to-bytes(SHA512-DIGEST-INFO)
+    }
+    digest.len() == 0 -> return
+    expected-opt = pkcs1-encoded-message(digest, info, modulus.len())
+    expected = expected-opt: {
+        ok -> it
+
+        -> return
+    }
+    recovered = rsa.rsa-encrypt-bytes(signature, exponent, modulus)
+    recovered.len() > modulus.len() -> return
+    padded = left-pad(recovered, modulus.len())
+    ok = crypto.constant-time-eq(expected, padded)
+}
+
+reverse32 = (data []byte) (out []byte) {
+    out = with-cap(32)
+    data.len() != 32 -> return
+    i <- [0..32): {
+        value = data[limits.sub-i64(31, i)]: {
+            ok -> it
+
+            -> 0
+        }
+        out.push(value)
+    }
+}
+
+array32-reversed = (data []byte) (out ?[32]byte) {
+    out = err('keys: expected 32 bytes')
+    data.len() != 32 -> return
+    fixed [32]byte
+    i <- [0..32): {
+        value = data[limits.sub-i64(31, i)]: {
+            ok -> it
+
+            -> 0
+        }
+        fixed[i]: {
+            ok -> it = value
+
+            -> _
+        }
+    }
+    out = fixed
+}
+
+fixed32-to-bytes = (data [32]byte) (out []byte) {
+    out = with-cap(32)
+    i <- [0..32): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        out.push(value)
+    }
+}
+
+fixed64-to-bytes = (data [64]byte) (out []byte) {
+    out = with-cap(64)
+    i <- [0..64): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        out.push(value)
+    }
+}
+
+fixed65-to-bytes = (data [65]byte) (out []byte) {
+    out = with-cap(65)
+    i <- [0..65): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        out.push(value)
+    }
+}
+
+fixed20-to-bytes = (data [20]byte) (out []byte) {
+    out = with-cap(20)
+    i <- [0..20): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        out.push(value)
+    }
+}
+
+fixed19-to-bytes = (data [19]byte) (out []byte) {
+    out = with-cap(19)
+    i <- [0..19): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        out.push(value)
+    }
+}
+
+append-copy = (data []byte, chunk []byte) (out []byte) {
+    out = data
+    i <- chunk: {
+        out.push(i)
+    }
+}
+
+own-bytes = (data []byte) (out []byte) {
+    out = with-cap(data.len())
+    i <- data: {
+        out.push(i)
+    }
+}
+
+all-zero = (data []byte) (yes bool) {
+    yes = true
+    i <- data: {
+        i != 0 -> yes = false
+    }
+}
+
+der-write-length = (data []byte, size i64) (out []byte) {
+    out = data
+    size < 0 || size > 65535 -> return
+    size < 128 -> {
+        out.push(size)
+        return
+    }
+    size <= 255 -> {
+        out.push(129)
+        out.push(size)
+        return
+    }
+    out.push(130)
+    out.push(size >> 8)
+    out.push(size & 255)
+}
+
+der-element = (data []byte, pos i64) (out ?[]byte, next i64) {
+    out = err('keys: truncated DER')
+    next = pos
+    pos < 0 || limits.add-i64(pos, 2) > data.len() -> return
+    length-pos = limits.add-i64(pos, 1)
+    first = data[length-pos]: {
+        ok -> it
+
+        -> return
+    }
+    first < 128 -> {
+        size = first
+        next = limits.add-i64(length-pos, 1)
+    }
+    first == 129 -> {
+        limits.add-i64(length-pos, 2) > data.len() -> return
+        high = data[limits.add-i64(length-pos, 1)]: {
+            ok -> it
+
+            -> return
+        }
+        size = high
+        next = limits.add-i64(length-pos, 2)
+    }
+    first == 130 -> {
+        limits.add-i64(length-pos, 3) > data.len() -> return
+        high = data[limits.add-i64(length-pos, 1)]: {
+            ok -> it
+
+            -> return
+        }
+        low = data[limits.add-i64(length-pos, 2)]: {
+            ok -> it
+
+            -> return
+        }
+        size = limits.add-i64(limits.mul-i64(high, 256), low)
+        next = limits.add-i64(length-pos, 3)
+    }
+    first > 130 -> return
+    limits.add-i64(next, size) > data.len() -> return
+    out = data.slice(next, limits.add-i64(next, size))
+    next = limits.add-i64(next, size)
+}
+
+der-integer = (data []byte) (out []byte) {
+    out = []
+    data.len() == 0 || data.len() > 33 -> return
+    first = data[0]: {
+        ok -> it
+
+        -> 0
+    }
+    data.len() > 1 && first == 0 -> {
+        second = data[1]: {
+            ok -> it
+
+            -> 0
+        }
+        second < 128 -> return
+        out = data.slice(1, data.len())
+        return
+    }
+    first >= 128 -> return
+    out = data
+}
+
+encode-der-integer = (data []byte) (out []byte) {
+    value = data
+    value.len() > 0 -> {
+        first = value[0]: {
+            ok -> it
+
+            -> 0
+        }
+        first == 0 -> value = value.slice(1, value.len())
+    }
+    value.len() == 0 -> value = with-len(1)
+    content []byte = with-cap(limits.add-i64(value.len(), 1))
+    first = value[0]: {
+        ok -> it
+
+        -> 0
+    }
+    first >= 128 -> content.push(0)
+    content = append-copy(content, value)
+    out = with-cap(limits.add-i64(content.len(), 3))
+    out.push(2)
+    out = der-write-length(out, content.len())
+    out = append-copy(out, content)
+}
+
+encode-ecdsa-der = (r []byte, s []byte) (out []byte) {
+    content []byte = with-cap(72)
+    content = encode-der-integer(r)
+    s-encoded = encode-der-integer(s)
+    content = append-copy(content, s-encoded)
+    out = with-cap(limits.add-i64(content.len(), 4))
+    out.push(48)
+    out = der-write-length(out, content.len())
+    out = append-copy(out, content)
+}
+
+decode-ecdsa-der = (data []byte) (out ?[]byte) {
+    out = err('keys: invalid ECDSA DER signature')
+    sequence-opt, pos = der-element(data, 0)
+    sequence = sequence-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != data.len() -> return
+    r-opt, pos = der-element(sequence, 0)
+    r-der = r-opt: {
+        ok -> it
+
+        -> return
+    }
+    s-opt, pos = der-element(sequence, pos)
+    s-der = s-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != sequence.len() -> return
+    r-value = der-integer(r-der)
+    s-value = der-integer(s-der)
+    r-value.len() == 0 || r-value.len() > 32 || s-value.len() == 0 || s-value.len() > 32 -> return
+    result []byte = with-cap(64)
+    r-padded = left-pad(r-value, 32)
+    s-padded = left-pad(s-value, 32)
+    result = append-copy(result, r-padded)
+    result = append-copy(result, s-padded)
+    out = result
+}
+
+compare-big-endian = (a []byte, b []byte) (out i64) {
+    out = 0
+    a.len() != b.len() -> return
+    i <- [0..a.len()): {
+        out != 0 -> return
+        av = a[i]: {
+            ok -> it
+
+            -> 0
+        }
+        bv = b[i]: {
+            ok -> it
+
+            -> 0
+        }
+        av > bv -> out = 1
+        av < bv -> out = -1
+    }
+}
+
+ecdsa-sign = (private []byte, message []byte) (out ?[]byte) {
+    out = err('keys: invalid P-256 private key')
+    private.len() == 0 || private.len() > 32 -> return
+    private-fixed = left-pad(private, 32)
+    order-le-array [32]byte = ecdsa.P256-N
+    order-le-bytes = fixed32-to-bytes(order-le-array)
+    order-big-bytes = reverse32(order-le-bytes)
+    all-zero(private-fixed) -> return
+    compare-big-endian(private-fixed, order-big-bytes) >= 0 -> return
+    hash [32]byte = sha256.sha256(message)
+    hash-big = fixed32-to-bytes(hash)
+    hash-reduced = hash-big
+    compare-big-endian(hash-big, order-big-bytes) >= 0 -> {
+        hash-le-opt = array32-reversed(hash-big)
+        hash-le = hash-le-opt: {
+            ok -> it
+
+            -> return
+        }
+        hash-le-bytes = fixed32-to-bytes(hash-le)
+        reduced, borrow = ecdsa.bn-sub(hash-le-bytes, order-le-bytes)
+        borrow != 0 -> return
+        hash-reduced = reverse32(fixed32-to-bytes(reduced))
+    }
+    key []byte = with-len(32)
+    key.fill(0)
+    value []byte = with-len(32)
+    value.fill(1)
+    seed-message []byte = with-cap(97)
+    seed-message = append-copy(seed-message, value)
+    seed-message.push(0)
+    seed-message = append-copy(seed-message, private-fixed)
+    seed-message = append-copy(seed-message, hash-reduced)
+    mac [32]byte = hmac.hmac-sha256(key, seed-message)
+    key = fixed32-to-bytes(mac)
+    mac = hmac.hmac-sha256(key, value)
+    value = fixed32-to-bytes(mac)
+    seed-message.clear()
+    seed-message = append-copy(seed-message, value)
+    seed-message.push(1)
+    seed-message = append-copy(seed-message, private-fixed)
+    seed-message = append-copy(seed-message, hash-reduced)
+    mac = hmac.hmac-sha256(key, seed-message)
+    key = fixed32-to-bytes(mac)
+    mac = hmac.hmac-sha256(key, value)
+    value = fixed32-to-bytes(mac)
+    crypto.wipe(seed-message)
+    attempt = 0
+    (attempt < 32) {
+        mac = hmac.hmac-sha256(key, value)
+        value = fixed32-to-bytes(mac)
+        nonce-big = value.slice(0, value.len())
+        nonce-le-opt = array32-reversed(nonce-big)
+        nonce-le = nonce-le-opt: {
+            ok -> it
+
+            -> return
+        }
+        nonce-le-bytes = fixed32-to-bytes(nonce-le)
+        all-zero(nonce-big) == false && ecdsa.bn-cmp(nonce-le-bytes, order-le-bytes) < 0 -> {
+            base = ecdsa.ec-get-basepoint()
+            point = ecdsa.ec-scalar-mult(nonce-le, base)
+            point-bytes = ecdsa.ec-point-to-bytes(point)
+            first = point-bytes[0]: {
+                ok -> it
+
+                -> 0
+            }
+            first != 4 -> return
+            r-big = point-bytes.slice(1, 33)
+            r-le-opt = array32-reversed(r-big)
+            r-le = r-le-opt: {
+                ok -> it
+
+                -> return
+            }
+            all-zero(r-big) == false -> {
+                private-le-opt = array32-reversed(private-fixed)
+                private-le = private-le-opt: {
+                    ok -> it
+
+                    -> return
+                }
+                hash-le-opt = array32-reversed(hash-reduced)
+                hash-le = hash-le-opt: {
+                    ok -> it
+
+                    -> return
+                }
+                r-le-bytes = fixed32-to-bytes(r-le)
+                private-le-bytes = fixed32-to-bytes(private-le)
+                rd = ecdsa.bn-mulmod(r-le-bytes, private-le-bytes, order-le-bytes)
+                hash-le-bytes = fixed32-to-bytes(hash-le)
+                sum = ecdsa.bn-addmod(rd, hash-le-bytes, order-le-bytes)
+                inverse = ecdsa.bn-invmod(nonce-le-bytes, order-le-bytes)
+                s-le = ecdsa.bn-mulmod(inverse, sum, order-le-bytes)
+                s-big = reverse32(fixed32-to-bytes(s-le))
+                all-zero(s-big) == false -> {
+                    inner = encode-ecdsa-der(r-big, s-big)
+                    signature []byte = with-cap(limits.add-i64(inner.len(), 40))
+                    signature = wire.write-string(signature, 'ecdsa-sha2-nistp256')
+                    signature = wire.write-bytes(signature, inner)
+                    crypto.wipe(private-fixed)
+                    crypto.wipe(nonce-big)
+                    crypto.wipe(nonce-le-bytes)
+                    crypto.wipe(key)
+                    crypto.wipe(value)
+                    out = signature
+                    return
+                }
+            }
+        }
+        update-message []byte = with-cap(65)
+        update-message = append-copy(update-message, value)
+        update-message.push(0)
+        mac = hmac.hmac-sha256(key, update-message)
+        key = fixed32-to-bytes(mac)
+        value = fixed32-to-bytes(mac)
+        crypto.wipe(update-message)
+        crypto.wipe(nonce-big)
+        attempt = limits.add-i64(attempt, 1)
+    }
+    crypto.wipe(private-fixed)
+    crypto.wipe(key)
+    crypto.wipe(value)
+}
+
+verify-signature = (key public-key, signed []byte, signature []byte) (ok bool) {
+    ok = false
+    pos = 0
+    algorithm-opt, pos = wire.read-string(signature, pos, 64)
+    algorithm = algorithm-opt: {
+        ok -> it
+
+        -> return
+    }
+    raw-opt, pos = wire.read-bytes(signature, pos, MAX-MPINT)
+    raw = raw-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != signature.len() -> return
+    algorithm == 'ssh-ed25519' && key.algorithm == 'ssh-ed25519' -> {
+        raw.len() != 64 || key.ed-public.len() != 32 -> return
+        public-opt = crypto.to-array32(key.ed-public)
+        public = public-opt: {
+            ok -> it
+
+            -> return
+        }
+        signature-array-opt = crypto.to-array32(raw.slice(32, 64))
+        signature-r-opt = crypto.to-array32(raw.slice(0, 32))
+        signature-r = signature-r-opt: {
+            ok -> it
+
+            -> return
+        }
+        signature-s = signature-array-opt: {
+            ok -> it
+
+            -> return
+        }
+        full [64]byte
+        i <- [0..32): {
+            r-value = signature-r[i]: {
+                ok -> it
+
+                -> 0
+            }
+            s-value = signature-s[i]: {
+                ok -> it
+
+                -> 0
+            }
+            full[i]: {
+                ok -> it = r-value
+
+                -> _
+            }
+            full[limits.add-i64(i, 32)]: {
+                ok -> it = s-value
+
+                -> _
+            }
+        }
+        ed25519.ed25519-verify(public, signed, full) == 1 -> ok = true
+    }
+    algorithm == 'rsa-sha2-256' && key.algorithm == 'ssh-rsa' -> {
+        ok = rsa-verify(key.rsa-modulus, key.rsa-exponent, 'sha256', signed, raw)
+    }
+    algorithm == 'rsa-sha2-512' && key.algorithm == 'ssh-rsa' -> {
+        ok = rsa-verify(key.rsa-modulus, key.rsa-exponent, 'sha512', signed, raw)
+    }
+    algorithm == 'ecdsa-sha2-nistp256' && key.algorithm == 'ecdsa-sha2-nistp256' -> {
+        key.ec-point.len() != 65 -> return
+        decoded-opt = decode-ecdsa-der(raw)
+        decoded = decoded-opt: {
+            ok -> it
+
+            -> return
+        }
+        public-opt = crypto.to-array32(decoded.slice(0, 32))
+        r-array = public-opt: {
+            ok -> it
+
+            -> return
+        }
+        s-opt = crypto.to-array32(decoded.slice(32, 64))
+        s-array = s-opt: {
+            ok -> it
+
+            -> return
+        }
+        full [64]byte
+        i <- [0..32): {
+            r-value = r-array[i]: {
+                ok -> it
+
+                -> 0
+            }
+            s-value = s-array[i]: {
+                ok -> it
+
+                -> 0
+            }
+            full[i]: {
+                ok -> it = r-value
+
+                -> _
+            }
+            full[limits.add-i64(i, 32)]: {
+                ok -> it = s-value
+
+                -> _
+            }
+        }
+        point [65]byte
+        i <- [0..65): {
+            value = key.ec-point[i]: {
+                ok -> it
+
+                -> 0
+            }
+            point[i]: {
+                ok -> it = value
+
+                -> _
+            }
+        }
+        ecdsa.ecdsa-verify(point, signed, full) == 1 -> ok = true
+    }
+}
+
+sign-message-for-algorithm = (key private-key, message []byte, algorithm str) (out ?[]byte) {
+    out = err('keys: private key cannot sign this algorithm')
+    key.algorithm == 'ssh-ed25519' && algorithm == 'ssh-ed25519' -> {
+        out = sign-ed25519(key.seed, message)
+        return
+    }
+    key.algorithm == 'ssh-rsa' && algorithm == 'rsa-sha2-512' -> {
+        out = rsa-sign(key.rsa-modulus, key.rsa-private, 'sha512', message)
+        return
+    }
+    key.algorithm == 'ssh-rsa' && algorithm == 'rsa-sha2-256' -> {
+        out = rsa-sign(key.rsa-modulus, key.rsa-private, 'sha256', message)
+        return
+    }
+    key.algorithm == 'ecdsa-sha2-nistp256' && algorithm == 'ecdsa-sha2-nistp256' -> {
+        out = ecdsa-sign(key.ec-private, message)
+    }
+}
+
+keys.sign-message-algorithm = (key private-key, message []byte, algorithm str) (out ?[]byte) {
+    out = sign-message-for-algorithm(key, message, algorithm)
+}
+
+keys.sign-message = (key private-key, message []byte) (out ?[]byte) {
+    algorithm = key.algorithm
+    key.algorithm == 'ssh-rsa' -> algorithm = 'rsa-sha2-512'
+    out = sign-message-for-algorithm(key, message, algorithm)
+}
+
+host-name = (host str, port i64) (out str) {
+    out = host
+    port != 22 -> out = '[' - host - ']:' - port.to-str()
+}
+
+hashed-host-matches = (pattern str, host str) (yes bool) {
+    yes = false
+    parts = pattern.split('|')
+    parts.len() != 4 -> return
+    version = parts[1]: {
+        ok -> it
+
+        -> return
+    }
+    version != '1' -> return
+    salt-text = parts[2]: {
+        ok -> it
+
+        -> return
+    }
+    hash-text = parts[3]: {
+        ok -> it
+
+        -> return
+    }
+    salt-opt = base64.decode(salt-text, BASE64-TABLE)
+    salt = salt-opt: {
+        ok -> it
+
+        -> return
+    }
+    expected-opt = base64.decode(hash-text, BASE64-TABLE)
+    expected = expected-opt: {
+        ok -> it
+
+        -> return
+    }
+    expected.len() != 20 -> return
+    digest [20]byte = hmac.hmac-sha1(salt, host.to-bytes())
+    yes = crypto.constant-time-eq(expected, fixed20-to-bytes(digest))
+}
+
+plain-host-matches = (pattern str, host str) (yes bool) {
+    yes = false
+    pattern == host -> {
+        yes = true
+        return
+    }
+    pattern.starts-with('*.') -> {
+        suffix = pattern.slice(1, pattern.len())
+        host.len() > suffix.len() -> yes = host.ends-with(suffix)
+    }
+}
+
+host-patterns-match = (patterns str, host str) (yes bool) {
+    yes = false
+    entries = patterns.split(',')
+    i <- entries: {
+        entry = i
+        entry.starts-with('!') -> {
+            plain = entry.slice(1, entry.len())
+            plain-host-matches(plain, host) -> return
+            hashed-host-matches(plain, host) -> return
+        }
+    }
+    i <- entries: {
+        entry = i
+        entry.starts-with('!') -> continue
+        plain-host-matches(entry, host) -> yes = true
+        hashed-host-matches(entry, host) -> yes = true
+    }
+}
+
+known-host-key = (line str, host str, port i64) (out ?public-key, matched bool) {
+    out = err('keys: invalid known_hosts line')
+    matched = false
+    fields = line.trim().fields()
+    fields.len() < 3 -> return
+    patterns = fields[0]: {
+        ok -> it
+
+        -> return
+    }
+    patterns.starts-with('@') -> return
+    name = host-name(host, port)
+    host-patterns-match(patterns, name) == false -> return
+    algorithm = fields[1]: {
+        ok -> it
+
+        -> return
+    }
+    encoded = fields[2]: {
+        ok -> it
+
+        -> return
+    }
+    blob-opt = base64.decode(encoded, BASE64-TABLE)
+    blob = blob-opt: {
+        ok -> it
+
+        -> return
+    }
+    decoded = decode-public(blob)
+    decoded: {
+        ok -> {
+            it.algorithm == algorithm -> {
+                out = it
+                matched = true
+            }
+        }
+
+        -> _
+    }
+}
+
+verify-known-host = (expected public-key, line str, host str, port i64) (status i64) {
+    status = 0
+    actual-opt, matched = known-host-key(line, host, port)
+    ! matched -> return
+    actual = actual-opt: {
+        ok -> it
+
+        -> return
+    }
+    crypto.constant-time-eq(expected.blob, actual.blob) -> status = 1
+    crypto.constant-time-eq(expected.blob, actual.blob) == false -> status = -1
+}
+
+make-ed25519-private = (seed []byte, comment str) (out ?private-key) {
+    out = err('keys: invalid Ed25519 private key')
+    seed.len() != 32 -> return
+    seed-array-opt = crypto.to-array32(seed)
+    seed-array = seed-array-opt: {
+        ok -> it
+
+        -> return
+    }
+    public-array = ed25519.ed25519-publickey(seed-array)
+    public = fixed32-to-bytes(public-array)
+    blob-opt = encode-ed25519-public(public)
+    blob = blob-opt: {
+        ok -> it
+
+        -> return
+    }
+    key private-key
+    key.algorithm = 'ssh-ed25519'
+    key.public-blob = blob
+    key.seed = own-bytes(seed)
+    key.comment = comment
+    out = key
+}
+
+make-rsa-private = (modulus []byte, exponent []byte, private []byte, comment str) (out ?private-key) {
+    out = make-rsa-private-full(modulus, exponent, private, [], [], [], comment)
+}
+
+make-rsa-private-full = (modulus []byte, exponent []byte, private []byte, iqmp []byte, p []byte, q []byte, comment str) (out ?private-key) {
+    out = err('keys: invalid RSA private key')
+    modulus.len() == 0 || modulus.len() > MAX-MPINT || exponent.len() == 0 || exponent.len() > MAX-MPINT || private.len() == 0 || private.len() > MAX-MPINT -> return
+    blob-opt = encode-rsa-public(exponent, modulus)
+    blob = blob-opt: {
+        ok -> it
+
+        -> return
+    }
+    key private-key
+    key.algorithm = 'ssh-rsa'
+    key.public-blob = blob
+    key.rsa-modulus = own-bytes(modulus)
+    key.rsa-exponent = own-bytes(exponent)
+    key.rsa-private = own-bytes(private)
+    key.rsa-iqmp = own-bytes(iqmp)
+    key.rsa-p = own-bytes(p)
+    key.rsa-q = own-bytes(q)
+    key.comment = comment
+    out = key
+}
+
+make-ecdsa-private = (private []byte, public []byte, comment str) (out ?private-key) {
+    out = err('keys: invalid P-256 private key')
+    private.len() == 0 || private.len() > 32 -> return
+    private-fixed = left-pad(private, 32)
+    private-array-opt = crypto.to-array32(private-fixed)
+    private-array = private-array-opt: {
+        ok -> it
+
+        -> return
+    }
+    all-zero(private-fixed) -> return
+    order-le-array [32]byte = ecdsa.P256-N
+    compare-big-endian(private-fixed, reverse32(fixed32-to-bytes(order-le-array))) >= 0 -> return
+    derived-array = ecdsa.ecdsa-publickey(private-array)
+    derived = fixed65-to-bytes(derived-array)
+    public.len() != 0 -> {
+        public.len() != 65 -> return
+        crypto.constant-time-eq(public, derived) == false -> return
+    }
+    blob-opt = encode-ecdsa-public(derived)
+    blob = blob-opt: {
+        ok -> it
+
+        -> return
+    }
+    key private-key
+    key.algorithm = 'ecdsa-sha2-nistp256'
+    key.public-blob = blob
+    key.ec-private = own-bytes(private)
+    key.ec-public = derived
+    key.comment = comment
+    crypto.wipe(private-fixed)
+    out = key
+}
+
+encode-openssh-private = (key private-key) (out ?[]byte) {
+    out = err('keys: private key cannot be encoded')
+    data = 'openssh-key-v1'.to-bytes()
+    data.push(0)
+    data = wire.write-string(data, 'none')
+    data = wire.write-string(data, 'none')
+    data = wire.write-bytes(data, [])
+    data = wire.write-u32(data, 1)
+    data = wire.write-bytes(data, key.public-blob)
+    block []byte = with-cap(1024)
+    block = wire.write-u32(block, 305419896)
+    block = wire.write-u32(block, 305419896)
+    block = wire.write-string(block, key.algorithm)
+    key.algorithm == 'ssh-ed25519' -> {
+        key.seed.len() != 32 -> return
+        public-array = ed25519.ed25519-publickey(key.seed.slice(0, 32))
+        public = fixed32-to-bytes(public-array)
+        blob-opt = encode-ed25519-public(public)
+        blob = blob-opt: {
+            ok -> it
+
+            -> return
+        }
+        crypto.constant-time-eq(blob, key.public-blob) == false -> return
+        private []byte = with-cap(64)
+        private.extend(key.seed)
+        private.extend(public)
+        block = wire.write-bytes(block, public)
+        block = wire.write-bytes(block, private)
+        crypto.wipe(private)
+    }
+    key.algorithm == 'ssh-rsa' -> {
+        key.rsa-modulus.len() == 0 || key.rsa-exponent.len() == 0 || key.rsa-private.len() == 0 -> return
+        key.rsa-iqmp.len() == 0 || key.rsa-p.len() == 0 || key.rsa-q.len() == 0 -> return
+        block = wire.write-mpint(block, key.rsa-modulus)
+        block = wire.write-mpint(block, key.rsa-exponent)
+        block = wire.write-mpint(block, key.rsa-private)
+        block = wire.write-mpint(block, key.rsa-iqmp)
+        block = wire.write-mpint(block, key.rsa-p)
+        block = wire.write-mpint(block, key.rsa-q)
+    }
+    key.algorithm == 'ecdsa-sha2-nistp256' -> {
+        key.ec-private.len() == 0 || key.ec-private.len() > 32 || key.ec-public.len() != 65 -> return
+        block = wire.write-string(block, 'nistp256')
+        block = wire.write-bytes(block, key.ec-public)
+        block = wire.write-bytes(block, key.ec-private)
+    }
+    key.algorithm != 'ssh-ed25519' && key.algorithm != 'ssh-rsa' && key.algorithm != 'ecdsa-sha2-nistp256' -> return
+    block = wire.write-string(block, key.comment)
+    remainder = limits.rem-i64(block.len(), 8)
+    remainder != 0 -> {
+        padding = limits.sub-i64(8, remainder)
+        i <- [1..limits.add-i64(padding, 1)): {
+            block.push(i)
+        }
+    }
+    data = wire.write-bytes(data, block)
+    crypto.wipe(block)
+    out = data
+}
+
+openssh-private-pem = (key private-key) (out ?str) {
+    out = err('keys: private key cannot be encoded')
+    blob-opt = encode-openssh-private(key)
+    blob = blob-opt: {
+        ok -> it
+
+        -> return
+    }
+    encoded = base64.encode-std(blob)
+    result = '-----BEGIN OPENSSH PRIVATE KEY-----\n'
+    pos = 0
+    (pos < encoded.len()) {
+        end = limits.add-i64(pos, 70)
+        end > encoded.len() -> end = encoded.len()
+        result = result - encoded.slice(pos, end) - '\n'
+        pos = end
+    }
+    result = result - '-----END OPENSSH PRIVATE KEY-----\n'
+    out = result
+}
+
+pem-body = (text str, label str) (out ?[]byte) {
+    out = err('keys: invalid PEM')
+    text.len() > MAX-PEM-TEXT -> return
+    begin = '-----BEGIN ' - label - '-----'
+    end = '-----END ' - label - '-----'
+    lines = text.lines()
+    active = false
+    ended = false
+    encoded = ''
+    i <- lines: {
+        line = i.trim()
+        ! active -> {
+            line == begin -> {
+                active = true
+                continue
+            }
+            continue
+        }
+        line == end -> {
+            active = false
+            ended = true
+            break
+        }
+        encoded.len() > MAX-PEM-TEXT -> return
+        encoded = encoded - line
+    }
+    ! ended || active -> return
+    encoded.len() == 0 -> return
+    decoded = base64.decode(encoded, BASE64-TABLE)
+    decoded: {
+        ok -> out = it
+
+        -> _
+    }
+}
+
+der-expect = (data []byte, pos i64, tag byte) (out ?[]byte, next i64) {
+    out = err('keys: unexpected DER tag')
+    next = pos
+    pos < 0 || pos >= data.len() -> return
+    actual = data[pos]: {
+        ok -> it
+
+        -> return
+    }
+    actual != tag -> return
+    element-opt, next = der-element(data, pos)
+    out = element-opt
+}
+
+der-integer-value = (data []byte, pos i64) (out ?[]byte, next i64) {
+    out = err('keys: invalid DER integer')
+    next = pos
+    encoded-opt, next = der-expect(data, pos, 2)
+    encoded = encoded-opt: {
+        ok -> it
+
+        -> return
+    }
+    value = der-integer(encoded)
+    value.len() == 0 -> return
+    out = value
+}
+
+parse-openssh-private-block = (block []byte, public-blob []byte, block-size i64) (out ?private-key) {
+    out = err('keys: invalid OpenSSH private key block')
+    block-size != 8 && block-size != 16 -> return
+    public-opt = decode-public(public-blob)
+    public-key-value = public-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos = 0
+    check1-opt, pos = wire.read-u32(block, pos)
+    check1 = check1-opt: {
+        ok -> it
+
+        -> return
+    }
+    check2-opt, pos = wire.read-u32(block, pos)
+    check2 = check2-opt: {
+        ok -> it
+
+        -> return
+    }
+    check1 != check2 -> return
+    algorithm-opt, pos = wire.read-string(block, pos, 64)
+    algorithm = algorithm-opt: {
+        ok -> it
+
+        -> return
+    }
+    algorithm != public-key-value.algorithm -> return
+    key private-key
+    key.public-blob = own-bytes(public-blob)
+    key.algorithm = public-key-value.algorithm
+    public-key-value.algorithm == 'ssh-ed25519' -> {
+        stored-public-opt, pos = wire.read-bytes(block, pos, 32)
+        stored-public = stored-public-opt: {
+            ok -> it
+
+            -> return
+        }
+        stored-public.len() != 32 -> return
+        private-opt, pos = wire.read-bytes(block, pos, 64)
+        private = private-opt: {
+            ok -> it
+
+            -> return
+        }
+        private.len() != 64 -> return
+        seed []byte = with-cap(32)
+        seed.extend(private.slice(0, 32))
+        embedded-public = private.slice(32, 64)
+        derived-public = ed25519.ed25519-publickey(seed.slice(0, 32))
+        crypto.constant-time-eq(stored-public, public-key-value.ed-public) == false -> return
+        crypto.constant-time-eq(embedded-public, stored-public) == false -> return
+        crypto.constant-time-eq(derived-public.to-vec(), stored-public) == false -> return
+        key.seed = own-bytes(seed)
+        crypto.wipe(private)
+    }
+    public-key-value.algorithm == 'ssh-rsa' -> {
+        modulus-opt, pos = wire.read-mpint(block, pos)
+        modulus = modulus-opt: {
+            ok -> it
+
+            -> return
+        }
+        exponent-opt, pos = wire.read-mpint(block, pos)
+        exponent = exponent-opt: {
+            ok -> it
+
+            -> return
+        }
+        private-opt, pos = wire.read-mpint(block, pos)
+        private = private-opt: {
+            ok -> it
+
+            -> return
+        }
+        iqmp-opt, pos = wire.read-mpint(block, pos)
+        iqmp = iqmp-opt: {
+            ok -> it
+
+            -> return
+        }
+        p-opt, pos = wire.read-mpint(block, pos)
+        p = p-opt: {
+            ok -> it
+
+            -> return
+        }
+        q-opt, pos = wire.read-mpint(block, pos)
+        q = q-opt: {
+            ok -> it
+
+            -> return
+        }
+        key.rsa-modulus = own-bytes(modulus)
+        key.rsa-exponent = own-bytes(exponent)
+        key.rsa-private = own-bytes(private)
+        key.rsa-iqmp = own-bytes(iqmp)
+        key.rsa-p = own-bytes(p)
+        key.rsa-q = own-bytes(q)
+        crypto.constant-time-eq(modulus, public-key-value.rsa-modulus) == false -> return
+        crypto.constant-time-eq(exponent, public-key-value.rsa-exponent) == false -> return
+    }
+    public-key-value.algorithm == 'ecdsa-sha2-nistp256' -> {
+        curve-opt, pos = wire.read-string(block, pos, 32)
+        curve = curve-opt: {
+            ok -> it
+
+            -> return
+        }
+        curve != 'nistp256' -> return
+        ec-public-opt, pos = wire.read-bytes(block, pos, 65)
+        ec-public-bytes = ec-public-opt: {
+            ok -> it
+
+            -> return
+        }
+        private-opt, pos = wire.read-bytes(block, pos, 32)
+        private = private-opt: {
+            ok -> it
+
+            -> return
+        }
+        private.len() == 0 || private.len() > 32 || ec-public-bytes.len() != 65 -> return
+        key.ec-private = own-bytes(private)
+        key.ec-public = own-bytes(ec-public-bytes)
+        crypto.constant-time-eq(ec-public-bytes, public-key-value.ec-point) == false -> return
+    }
+    comment-opt, pos = wire.read-string(block, pos, MAX-STRING)
+    comment = comment-opt: {
+        ok -> it
+
+        -> return
+    }
+    key.comment = comment
+    padding = limits.sub-i64(block.len(), pos)
+    padding < 0 || padding > block-size -> return
+    i <- [0..padding): {
+        expected = limits.add-i64(i, 1)
+        actual-opt = block[limits.add-i64(pos, i)]
+        actual = actual-opt: {
+            ok -> it
+
+            -> return
+        }
+        actual != expected -> return
+    }
+    out = key
+}
+
+decrypt-openssh-block = (encrypted []byte, password str, kdf-options []byte) (out ?[]byte) {
+    out = err('keys: incorrect password or invalid encrypted key')
+    password.len() == 0 -> return
+    encrypted.len() == 0 -> return
+    salt-opt, options-pos = wire.read-string(kdf-options, 0, MAX-STRING)
+    salt = salt-opt: {
+        ok -> it
+
+        -> return
+    }
+    salt.len() == 0 -> return
+    rounds-opt, options-pos = wire.read-u32(kdf-options, options-pos)
+    rounds = rounds-opt: {
+        ok -> it
+
+        -> return
+    }
+    options-pos != kdf-options.len() -> return
+    rounds < 1 || rounds.to-i64() > blowfish.MAX-BCRYPT-ROUNDS -> return
+    password-bytes = password.to-bytes()
+    salt-bytes = salt.to-bytes()
+    derived-opt = blowfish.bcrypt-pbkdf(password-bytes, salt-bytes, 48, rounds.to-i64())
+    crypto.wipe(password-bytes)
+    crypto.wipe(salt-bytes)
+    derived = derived-opt: {
+        ok -> it
+
+        -> return
+    }
+    derived.len() != 48 -> {
+        crypto.wipe(derived)
+        return
+    }
+    key-opt = crypto.to-array32(derived.slice(0, 32))
+    key = key-opt: {
+        ok -> it
+
+        -> {
+            crypto.wipe(derived)
+            return
+        }
+    }
+    iv-opt = crypto.to-array16(derived.slice(32, 48))
+    iv = iv-opt: {
+        ok -> it
+
+        -> {
+            crypto.wipe(derived)
+            return
+        }
+    }
+    crypto.wipe(derived)
+    decrypted = aes-ctr.crypt-256(encrypted, key, iv)
+    decrypted.len() < 8 -> {
+        crypto.wipe(decrypted)
+        return
+    }
+    check1-opt, check-pos = wire.read-u32(decrypted, 0)
+    check1 = check1-opt: {
+        ok -> it
+
+        -> {
+            crypto.wipe(decrypted)
+            return
+        }
+    }
+    check2-opt, check-pos = wire.read-u32(decrypted, check-pos)
+    check2 = check2-opt: {
+        ok -> it
+
+        -> {
+            crypto.wipe(decrypted)
+            return
+        }
+    }
+    check1 != check2 -> {
+        crypto.wipe(decrypted)
+        return
+    }
+    out = decrypted
+}
+
+parse-openssh-private = (data []byte, password str) (out ?private-key) {
+    out = err('keys: invalid OpenSSH private key')
+    data.len() > MAX-PRIVATE-KEY -> return
+    data.len() < 15 -> return
+    magic = data.slice(0, 15)
+    pos = 15
+    magic-prefix-opt = magic.slice(0, 14).to-str()
+    magic-prefix = magic-prefix-opt: {
+        ok -> it
+
+        -> return
+    }
+    magic-prefix != 'openssh-key-v1' -> return
+    magic-last = magic[14]: {
+        ok -> it
+
+        -> return
+    }
+    magic-last != 0 -> return
+    cipher-opt, pos = wire.read-string(data, pos, 32)
+    cipher = cipher-opt: {
+        ok -> it
+
+        -> return
+    }
+    kdf-opt, pos = wire.read-string(data, pos, 32)
+    kdf = kdf-opt: {
+        ok -> it
+
+        -> return
+    }
+    kdf-options-opt, pos = wire.read-bytes(data, pos, MAX-STRING)
+    kdf-options = kdf-options-opt: {
+        ok -> it
+
+        -> return
+    }
+    count-opt, pos = wire.read-u32(data, pos)
+    count = count-opt: {
+        ok -> it
+
+        -> return
+    }
+    count != 1 -> return
+    public-blob-opt, pos = wire.read-bytes(data, pos, MAX-STRING)
+    public-blob = public-blob-opt: {
+        ok -> it
+
+        -> return
+    }
+    encrypted-opt, pos = wire.read-bytes(data, pos, MAX-PRIVATE-KEY)
+    encrypted = encrypted-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != data.len() -> return
+    cipher == 'none' -> {
+        kdf != 'none' || kdf-options.len() != 0 -> return
+        parsed = parse-openssh-private-block(encrypted, public-blob, 8)
+        crypto.wipe(encrypted)
+        out = parsed
+        return
+    }
+    cipher == 'aes256-ctr' && kdf == 'bcrypt' -> {
+        decrypted-opt = decrypt-openssh-block(encrypted, password, kdf-options)
+        crypto.wipe(encrypted)
+        decrypted = decrypted-opt: {
+            ok -> it
+
+            -> return
+        }
+        parsed = parse-openssh-private-block(decrypted, public-blob, 16)
+        crypto.wipe(decrypted)
+        out = parsed
+        return
+    }
+    out = err('keys: unsupported OpenSSH private-key cipher')
+}
+
+parse-pkcs1-private = (data []byte, comment str) (out ?private-key) {
+    out = err('keys: invalid PKCS#1 RSA key')
+    sequence-opt, pos = der-expect(data, 0, 48)
+    sequence = sequence-opt: {
+        ok -> it
+
+        -> return
+    }
+    version-opt, pos = der-integer-value(sequence, pos)
+    version = version-opt: {
+        ok -> it
+
+        -> return
+    }
+    version.len() != 1 || version[0] != 0 -> return
+    modulus-opt, pos = der-integer-value(sequence, pos)
+    modulus = modulus-opt: {
+        ok -> it
+
+        -> return
+    }
+    exponent-opt, pos = der-integer-value(sequence, pos)
+    exponent = exponent-opt: {
+        ok -> it
+
+        -> return
+    }
+    private-opt, pos = der-integer-value(sequence, pos)
+    private = private-opt: {
+        ok -> it
+
+        -> return
+    }
+    p-opt, pos = der-integer-value(sequence, pos)
+    p = p-opt: {
+        ok -> it
+
+        -> return
+    }
+    q-opt, pos = der-integer-value(sequence, pos)
+    q = q-opt: {
+        ok -> it
+
+        -> return
+    }
+    dp-opt, pos = der-integer-value(sequence, pos)
+    dp = dp-opt: {
+        ok -> it
+
+        -> return
+    }
+    dq-opt, pos = der-integer-value(sequence, pos)
+    dq = dq-opt: {
+        ok -> it
+
+        -> return
+    }
+    iqmp-opt, pos = der-integer-value(sequence, pos)
+    iqmp = iqmp-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != sequence.len() -> return
+    crypto.wipe(dp)
+    crypto.wipe(dq)
+    all-zero(modulus) || all-zero(exponent) || all-zero(private) -> return
+    out = make-rsa-private-full(modulus, exponent, private, iqmp, p, q, comment)
+}
+
+parse-sec1-ec-private = (data []byte, comment str) (out ?private-key) {
+    out = err('keys: invalid SEC1 P-256 key')
+    sequence-opt, pos = der-expect(data, 0, 48)
+    sequence = sequence-opt: {
+        ok -> it
+
+        -> return
+    }
+    version-opt, pos = der-integer-value(sequence, pos)
+    version = version-opt: {
+        ok -> it
+
+        -> return
+    }
+    version.len() != 1 || version[0] != 1 -> return
+    private-opt, pos = der-expect(sequence, pos, 4)
+    private = private-opt: {
+        ok -> it
+
+        -> return
+    }
+    private.len() == 0 || private.len() > 32 -> return
+    public []byte = []
+    pos < sequence.len() -> {
+        tag-opt = sequence[pos]
+        tag = tag-opt: {
+            ok -> it
+
+            -> return
+        }
+        tag == 160 -> {
+            parameters-opt, pos = der-expect(sequence, pos, 160)
+            parameters = parameters-opt: {
+                ok -> it
+
+                -> return
+            }
+            oid-opt, next = der-expect(parameters, 0, 6)
+            oid = oid-opt: {
+                ok -> it
+
+                -> return
+            }
+            next != parameters.len() -> return
+            oid.to-hex-lower() != '2a8648ce3d030107' -> return
+        }
+    }
+    pos < sequence.len() -> {
+        tag-opt = sequence[pos]
+        tag = tag-opt: {
+            ok -> it
+
+            -> return
+        }
+        tag == 161 -> {
+            public-wrapper-opt, pos = der-expect(sequence, pos, 161)
+            public-wrapper = public-wrapper-opt: {
+                ok -> it
+
+                -> return
+            }
+            bit-string-opt, next = der-expect(public-wrapper, 0, 3)
+            bit-string = bit-string-opt: {
+                ok -> it
+
+                -> return
+            }
+            next != public-wrapper.len() || bit-string.len() != 66 -> return
+            first = bit-string[0]: {
+                ok -> it
+
+                -> return
+            }
+            first != 0 -> return
+            public = bit-string.slice(1, bit-string.len())
+        }
+    }
+    pos != sequence.len() -> return
+    out = make-ecdsa-private(private, public, comment)
+}
+
+parse-pkcs8-private = (data []byte, comment str) (out ?private-key) {
+    out = err('keys: invalid PKCS#8 key')
+    sequence-opt, pos = der-expect(data, 0, 48)
+    sequence = sequence-opt: {
+        ok -> it
+
+        -> return
+    }
+    version-opt, pos = der-integer-value(sequence, pos)
+    version = version-opt: {
+        ok -> it
+
+        -> return
+    }
+    version.len() != 1 || version[0] != 0 -> return
+    algorithm-opt, pos = der-expect(sequence, pos, 48)
+    algorithm = algorithm-opt: {
+        ok -> it
+
+        -> return
+    }
+    algorithm-pos = 0
+    oid-opt, algorithm-pos = der-expect(algorithm, algorithm-pos, 6)
+    oid = oid-opt: {
+        ok -> it
+
+        -> return
+    }
+    oid-hex = oid.to-hex-lower()
+    private-opt, pos = der-expect(sequence, pos, 4)
+    private = private-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != sequence.len() -> return
+    oid-hex == '2a864886f70d010101' -> {
+        algorithm-pos < algorithm.len() -> {
+            null-opt, algorithm-pos = der-expect(algorithm, algorithm-pos, 5)
+            null-value = null-opt: {
+                ok -> it
+
+                -> return
+            }
+            null-value.len() != 0 -> return
+        }
+        algorithm-pos != algorithm.len() -> return
+        out = parse-pkcs1-private(private, comment)
+        return
+    }
+    oid-hex == '2b6570' -> {
+        algorithm-pos != algorithm.len() -> return
+        seed-opt, next = der-expect(private, 0, 4)
+        seed = seed-opt: {
+            ok -> it
+
+            -> return
+        }
+        next != private.len() || seed.len() != 32 -> return
+        out = make-ed25519-private(seed, comment)
+        return
+    }
+    oid-hex == '2a8648ce3d0201' -> {
+        parameters-opt, algorithm-pos = der-expect(algorithm, algorithm-pos, 6)
+        parameters = parameters-opt: {
+            ok -> it
+
+            -> return
+        }
+        algorithm-pos != algorithm.len() -> return
+        parameters.to-hex-lower() != '2a8648ce3d030107' -> return
+        out = parse-sec1-ec-private(private, comment)
+        return
+    }
+    out = err('keys: unsupported PKCS#8 algorithm')
+}
+
+parse-private-key = (text str, password str) (out ?private-key) {
+    out = err('keys: invalid private key text')
+    text.len() > MAX-PEM-TEXT -> return
+    text.starts-with('-----BEGIN OPENSSH PRIVATE KEY-----') -> {
+        blob-opt = pem-body(text, 'OPENSSH PRIVATE KEY')
+        blob = blob-opt: {
+            ok -> it
+
+            -> return
+        }
+        out = parse-openssh-private(blob, password)
+        return
+    }
+    text.starts-with('-----BEGIN RSA PRIVATE KEY-----') -> {
+        blob-opt = pem-body(text, 'RSA PRIVATE KEY')
+        blob = blob-opt: {
+            ok -> it
+
+            -> return
+        }
+        out = parse-pkcs1-private(blob, '')
+        return
+    }
+    text.starts-with('-----BEGIN EC PRIVATE KEY-----') -> {
+        blob-opt = pem-body(text, 'EC PRIVATE KEY')
+        blob = blob-opt: {
+            ok -> it
+
+            -> return
+        }
+        out = parse-sec1-ec-private(blob, '')
+        return
+    }
+    text.starts-with('-----BEGIN PRIVATE KEY-----') -> {
+        blob-opt = pem-body(text, 'PRIVATE KEY')
+        blob = blob-opt: {
+            ok -> it
+
+            -> return
+        }
+        out = parse-pkcs8-private(blob, '')
+        return
+    }
+    text.starts-with('-----BEGIN ENCRYPTED PRIVATE KEY-----') -> {
+        out = err('keys: encrypted PKCS#8 keys are unsupported')
+        return
+    }
+    out = err('keys: unsupported private key format')
+}
+
+parse-public-key-text = (text str) (out ?public-key) {
+    out = err('keys: invalid public key text')
+    text.len() > MAX-PEM-TEXT -> return
+    text.starts-with('-----BEGIN SSH2 PUBLIC KEY-----') -> {
+        blob-opt = pem-body(text, 'SSH2 PUBLIC KEY')
+        blob = blob-opt: {
+            ok -> it
+
+            -> return
+        }
+        out = decode-public(blob)
+        return
+    }
+    out = parse-authorized-key(text)
+}

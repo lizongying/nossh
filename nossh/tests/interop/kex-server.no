@@ -1,0 +1,129 @@
+# nossh/src/ssh/crypto
+# nossh/src/ssh/kex
+# nossh/src/ssh/keys
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+# nossh/src/ssh/wire
+
+arg-value = (index i64) (out str) {
+    out = ''
+    value-opt = os.arg(index)
+    value = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = value
+}
+
+main-fn = () {
+    port-text = arg-value(1)
+    key-path = arg-value(2)
+    mode = arg-value(3)
+    port-opt = port-text.to-i64()
+    port = 0
+    port-opt: {
+        ok -> port = it
+
+        -> {
+            print('KEX-SERVER-FAILED port')
+            os.exit(1)
+        }
+    }
+    raw = fs.read-file(key-path)
+    text-opt = raw.to-str()
+    text = text-opt: {
+        ok -> it
+
+        -> {
+            print('KEX-SERVER-FAILED key-read')
+            os.exit(1)
+        }
+    }
+    host-opt = keys.parse-private-key(text, '')
+    host keys.private-key
+    host-opt: {
+        ok -> host = it
+
+        -> {
+            print('KEX-SERVER-FAILED key-parse')
+            os.exit(1)
+        }
+    }
+    listen-opt = net.listen-on('127.0.0.1', port)
+    listener net.listener
+    listen-opt: {
+        ok -> listener = it
+
+        -> {
+            print('KEX-SERVER-FAILED listen')
+            os.exit(1)
+        }
+    }
+    accept-opt = listener.accept-with-timeout(10000)
+    connection net.conn
+    accept-opt: {
+        ok -> connection = it
+
+        -> {
+            print('KEX-SERVER-FAILED accept')
+            listener.close()
+            os.exit(1)
+        }
+    }
+    listener.close()
+    fd = connection.fd-of()
+    posix.set-nonblock(fd)
+    state = transport.init(fd, false)
+    state = kex.server-handshake(state, host)
+    state.status != 0 -> {
+        print('KEX-SERVER-FAILED ' - state.last-error)
+        state.leave()
+        host.leave()
+        os.exit(1)
+    }
+    print('KEX-SERVER-OK ' - state.remote-version - ' ' - state.cipher-in - ' ' - state.cipher-out)
+    mode == 'rekey-service' -> {
+        print('KEX-SERVER-SERVICE-SEQ ' - state.recv-seq.to-str())
+        state = transport.recv-packet(state)
+        state.status != 0 || transport.message-type(state) != 5 -> {
+            print('KEX-SERVER-REKEY-FAILED service-packet seq=' - state.recv-seq.to-str() - ' ' - state.last-error)
+            state.leave()
+            host.leave()
+            os.exit(1)
+        }
+        accept []byte = with-cap(16)
+        accept.push(6)
+        accept = wire.write-string(accept, 'ssh-userauth')
+        state = transport.send-packet(state, accept)
+        state.status != 0 -> {
+            print('KEX-SERVER-REKEY-FAILED service-accept ' - state.last-error)
+            state.leave()
+            host.leave()
+            os.exit(1)
+        }
+        mode = 'rekey'
+    }
+    mode == 'rekey' -> {
+        session-id = transport.own-bytes(state.session-id)
+        state = kex.server-rekey(state, host)
+        state.status != 0 -> {
+            print('KEX-SERVER-REKEY-FAILED ' - state.last-error)
+            state.leave()
+            host.leave()
+            os.exit(1)
+        }
+        crypto.constant-time-eq(session-id, state.session-id) == false -> {
+            print('KEX-SERVER-REKEY-FAILED session-id')
+            state.leave()
+            host.leave()
+            os.exit(1)
+        }
+        print('KEX-SERVER-REKEY-OK ' - state.cipher-in - ' ' - state.cipher-out)
+    }
+    state = transport.send-disconnect(state, 11, 'nossh KEX gate complete')
+    state.leave()
+    host.leave()
+}
+
+main-fn()

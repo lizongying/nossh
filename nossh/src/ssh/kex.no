@@ -1,0 +1,691 @@
+# nossh/src/ssh/algorithms
+# nossh/src/ssh/crypto
+# nossh/src/ssh/keys
+# nossh/src/ssh/limits
+# nossh/src/ssh/random
+# nossh/src/ssh/transport
+# nossh/src/ssh/wire
+
+; Curve25519 SSH-2 key exchange and strict transport activation.
+MSG-KEX-ECDH-INIT = 30
+MSG-KEX-ECDH-REPLY = 31
+
+ephemeral {
+    private []byte
+    public []byte
+}
+
+ephemeral {
+    leave
+}
+
+ephemeral.leave = () {
+    crypto.wipe(.private)
+    crypto.wipe(.public)
+}
+
+key-material {
+    iv-c2s []byte
+    iv-s2c []byte
+    key-c2s []byte
+    key-s2c []byte
+    mac-c2s []byte
+    mac-s2c []byte
+    session-id []byte
+}
+
+key-material {
+    leave
+}
+
+key-material.leave = () {
+    crypto.wipe(.iv-c2s)
+    crypto.wipe(.iv-s2c)
+    crypto.wipe(.key-c2s)
+    crypto.wipe(.key-s2c)
+    crypto.wipe(.mac-c2s)
+    crypto.wipe(.mac-s2c)
+    crypto.wipe(.session-id)
+}
+
+client-result {
+    shared []byte
+    exchange-hash []byte
+    host-key keys.public-key
+}
+
+all-zero = (data []byte) (yes bool) {
+    yes = true
+    data.len() == 0 -> return
+    i <- data: {
+        i != 0 -> yes = false
+    }
+}
+
+kex.generate-ephemeral = () (out ?ephemeral) {
+    out = err('kex: entropy unavailable')
+    private-opt = random.random-bytes(32)
+    private = private-opt: {
+        ok -> it
+
+        -> return
+    }
+    public = x25519.x25519-scalarmult-base-bytes(private)
+    public.len() != 32 -> return
+    value ephemeral
+    value.private = private
+    value.public = public
+    out = value
+}
+
+kex.client-offer = (local ephemeral) (out ?[]byte) {
+    out = err('kex: invalid client ephemeral key')
+    local.public.len() != 32 -> return
+    packet []byte = with-cap(37)
+    packet.push(MSG-KEX-ECDH-INIT)
+    packet = wire.write-bytes(packet, local.public)
+    out = packet
+}
+
+kex.parse-client-offer = (payload []byte) (out ?[]byte) {
+    out = err('kex: malformed ECDH_INIT')
+    payload.len() != 37 -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-KEX-ECDH-INIT -> return
+    public-opt, pos = wire.read-bytes(payload, 1, 32)
+    public = public-opt: {
+        ok -> it
+
+        -> return
+    }
+    public.len() != 32 || pos != payload.len() -> return
+    all-zero(public) -> return
+    out = public
+}
+
+kex.exchange-hash = (client-version str, server-version str, client-init []byte, server-init []byte, host-key []byte, client-public []byte, server-public []byte, shared []byte) (out []byte) {
+    out = with-cap(1024)
+    out = wire.write-string(out, client-version)
+    out = wire.write-string(out, server-version)
+    out = wire.write-bytes(out, client-init)
+    out = wire.write-bytes(out, server-init)
+    out = wire.write-bytes(out, host-key)
+    out = wire.write-bytes(out, client-public)
+    out = wire.write-bytes(out, server-public)
+    out = wire.write-mpint(out, shared)
+    digest [32]byte = sha256.sha256(out)
+    out = crypto.fixed32-to-bytes(digest)
+}
+
+host-key-matches = (selected str, actual str) (yes bool) {
+    yes = false
+    selected == 'ssh-ed25519' && actual == 'ssh-ed25519' -> yes = true
+    selected == 'ecdsa-sha2-nistp256' && actual == 'ecdsa-sha2-nistp256' -> yes = true
+    selected == 'rsa-sha2-512' && actual == 'ssh-rsa' -> yes = true
+    selected == 'rsa-sha2-256' && actual == 'ssh-rsa' -> yes = true
+}
+
+signature-algorithm-matches = (selected str, signature []byte) (yes bool) {
+    yes = false
+    algorithm-opt, pos = wire.read-string(signature, 0, 64)
+    algorithm = algorithm-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos >= signature.len() -> return
+    yes = algorithm == selected
+}
+
+kex.server-reply = (host keys.private-key, client-public []byte, local ephemeral, client-version str, server-version str, client-init []byte, server-init []byte, selected transport.negotiated) (out ?[]byte, shared []byte, hash []byte) {
+    out = err('kex: invalid server ephemeral state')
+    client-public.len() != 32 || local.private.len() != 32 || local.public.len() != 32 -> {
+        return
+    }
+    host.public-blob.len() == 0 || host-key-matches(selected.host-key, host.algorithm) == false -> {
+        return
+    }
+    all-zero(client-public) -> {
+        return
+    }
+    shared = x25519.x25519-scalarmult-bytes(local.private, client-public)
+    shared.len() != 32 || all-zero(shared) -> {
+        crypto.wipe(shared)
+        out = err('kex: invalid shared secret')
+        return
+    }
+    hash = exchange-hash(client-version, server-version, client-init, server-init, host.public-blob, client-public, local.public, shared)
+    signature-opt = keys.sign-message-algorithm(host, hash, selected.host-key)
+    signature = signature-opt: {
+        ok -> it
+
+        -> {
+            crypto.wipe(shared)
+            return
+        }
+    }
+    packet []byte = with-cap(limits.add-i64(limits.add-i64(host.public-blob.len(), signature.len()), 40))
+    packet.push(MSG-KEX-ECDH-REPLY)
+    packet = wire.write-bytes(packet, host.public-blob)
+    packet = wire.write-bytes(packet, local.public)
+    packet = wire.write-bytes(packet, signature)
+    out = packet
+}
+
+kex.client-accept = (reply []byte, local ephemeral, client-version str, server-version str, client-init []byte, server-init []byte, selected transport.negotiated) (out ?client-result) {
+    out = err('kex: malformed ECDH_REPLY')
+    reply.len() < 5 -> return
+    first = reply[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-KEX-ECDH-REPLY -> return
+    pos = 1
+    host-blob-opt, pos = wire.read-bytes(reply, pos, limits.MAX-STRING)
+    host-blob = host-blob-opt: {
+        ok -> it
+
+        -> return
+    }
+    server-public-opt, pos = wire.read-bytes(reply, pos, 32)
+    server-public = server-public-opt: {
+        ok -> it
+
+        -> return
+    }
+    signature-opt, pos = wire.read-bytes(reply, pos, limits.MAX-MPINT)
+    signature = signature-opt: {
+        ok -> it
+
+        -> return
+    }
+    server-public.len() != 32 || pos != reply.len() || local.private.len() != 32 -> return
+    all-zero(server-public) -> return
+    host-opt = keys.decode-public(host-blob)
+    host = host-opt: {
+        ok -> it
+
+        -> return
+    }
+    host-key-matches(selected.host-key, host.algorithm) == false -> return
+    signature-algorithm-matches(selected.host-key, signature) == false -> return
+    shared = x25519.x25519-scalarmult-bytes(local.private, server-public)
+    shared.len() != 32 || all-zero(shared) -> {
+        crypto.wipe(shared)
+        out = err('kex: invalid shared secret')
+        return
+    }
+    hash = exchange-hash(client-version, server-version, client-init, server-init, host-blob, local.public, server-public, shared)
+    keys.verify-signature(host, hash, signature) == false -> {
+        crypto.wipe(shared)
+        out = err('kex: host signature verification failed')
+        return
+    }
+    result client-result
+    result.shared = shared
+    result.exchange-hash = hash
+    result.host-key = host
+    out = result
+}
+
+kex.derive-keys = (shared []byte, hash []byte, session-id []byte, selected transport.negotiated) (out ?key-material) {
+    out = err('kex: unsupported key derivation profile')
+    shared.len() != 32 || all-zero(shared) -> return
+    hash.len() != 32 || session-id.len() != 32 -> return
+    selected.kex != 'curve25519-sha256' && selected.kex != 'curve25519-sha256@libssh.org' -> return
+    selected.compression != 'none' -> return
+    key-c-len = algorithms.cipher-key-len(selected.cipher-c2s)
+    key-s-len = algorithms.cipher-key-len(selected.cipher-s2c)
+    iv-c-len = algorithms.cipher-iv-len(selected.cipher-c2s)
+    iv-s-len = algorithms.cipher-iv-len(selected.cipher-s2c)
+    algorithms.supported-cipher(selected.cipher-c2s) == false -> return
+    algorithms.supported-cipher(selected.cipher-s2c) == false -> return
+    mac-c-len = 0
+    mac-s-len = 0
+    algorithms.is-gcm(selected.cipher-c2s) == false -> mac-c-len = algorithms.mac-len(selected.mac-c2s)
+    algorithms.is-gcm(selected.cipher-s2c) == false -> mac-s-len = algorithms.mac-len(selected.mac-s2c)
+    key-c-len == 0 || key-s-len == 0 -> return
+    algorithms.is-gcm(selected.cipher-c2s) == false && mac-c-len == 0 -> return
+    algorithms.is-gcm(selected.cipher-s2c) == false && mac-s-len == 0 -> return
+    encoded-k []byte = with-cap(35)
+    encoded-k = wire.write-mpint(encoded-k, shared)
+    material key-material
+    material.iv-c2s = crypto.derive-key(encoded-k, hash, session-id, 65, iv-c-len)
+    material.iv-c2s.len() != iv-c-len -> return
+    material.iv-s2c = crypto.derive-key(encoded-k, hash, session-id, 66, iv-s-len)
+    material.iv-s2c.len() != iv-s-len -> return
+    material.key-c2s = crypto.derive-key(encoded-k, hash, session-id, 67, key-c-len)
+    material.key-c2s.len() != key-c-len -> return
+    material.key-s2c = crypto.derive-key(encoded-k, hash, session-id, 68, key-s-len)
+    material.key-s2c.len() != key-s-len -> return
+    mac-c-len > 0 -> {
+        material.mac-c2s = crypto.derive-key(encoded-k, hash, session-id, 69, mac-c-len)
+        material.mac-c2s.len() != mac-c-len -> return
+    }
+    mac-s-len > 0 -> {
+        material.mac-s2c = crypto.derive-key(encoded-k, hash, session-id, 70, mac-s-len)
+        material.mac-s2c.len() != mac-s-len -> return
+    }
+    material.session-id = transport.own-bytes(session-id)
+    crypto.wipe(encoded-k)
+    out = material
+}
+
+kex.install-client-out = (state transport, selected transport.negotiated, material key-material) (out transport) {
+    out = state
+    counter = material.iv-c2s
+    algorithms.is-gcm(selected.cipher-c2s) -> counter = []
+    out = transport.set-out-keys(out, selected.cipher-c2s, material.key-c2s, material.iv-c2s, material.mac-c2s, counter)
+}
+
+kex.install-client-in = (state transport, selected transport.negotiated, material key-material) (out transport) {
+    out = state
+    counter = material.iv-s2c
+    algorithms.is-gcm(selected.cipher-s2c) -> counter = []
+    out = transport.set-in-keys(out, selected.cipher-s2c, material.key-s2c, material.iv-s2c, material.mac-s2c, counter)
+}
+
+kex.install-server-out = (state transport, selected transport.negotiated, material key-material) (out transport) {
+    out = state
+    counter = material.iv-s2c
+    algorithms.is-gcm(selected.cipher-s2c) -> counter = []
+    out = transport.set-out-keys(out, selected.cipher-s2c, material.key-s2c, material.iv-s2c, material.mac-s2c, counter)
+}
+
+kex.install-server-in = (state transport, selected transport.negotiated, material key-material) (out transport) {
+    out = state
+    counter = material.iv-c2s
+    algorithms.is-gcm(selected.cipher-c2s) -> counter = []
+    out = transport.set-in-keys(out, selected.cipher-c2s, material.key-c2s, material.iv-c2s, material.mac-c2s, counter)
+}
+
+known-host-status = (expected keys.public-key, text str, host str, port i64) (status i64) {
+    status = 0
+    lines = text.lines()
+    i <- lines: {
+        line = i: {
+            ok -> it
+
+            -> continue
+        }
+        line.len() == 0 -> continue
+        result = keys.verify-known-host(expected, line, host, port)
+        result == 1 -> {
+            status = 1
+            return
+        }
+        result == -1 -> status = -1
+    }
+}
+
+make-local-init = (state transport, client bool) (out transport, local-init []byte) {
+    out = state
+    local-init = []
+    local-init-opt = transport.kex-init-payload(client)
+    local-init-opt: {
+        ok -> {
+            local-init = it
+            _
+        }
+
+        -> {
+            out = transport.fail(out, 'kex: KEXINIT entropy unavailable')
+            return
+        }
+    }
+    out = transport.begin-kex(out, false)
+}
+
+accept-init = (state transport, client bool) (out transport, remote-init []byte, selected transport.negotiated) {
+    out = state
+    remote-init = []
+    transport.message-type(out) != transport.MSG-KEXINIT -> {
+        out = transport.fail(out, 'kex: expected KEXINIT')
+        return
+    }
+    remote-init = transport.own-bytes(out.payload)
+    offer-opt = transport.parse-kexinit(out.payload)
+    offer transport.kex-offer
+    offer-opt: {
+        ok -> {
+            offer = it
+            _
+        }
+
+        -> {
+            out = transport.fail(out, 'kex: malformed peer KEXINIT')
+            return
+        }
+    }
+    selected-opt = transport.negotiate(offer, client)
+    selected-opt: {
+        ok -> {
+            selected = it
+            _
+        }
+
+        -> {
+            out = transport.fail(out, 'kex: no common algorithm')
+            return
+        }
+    }
+    out = transport.begin-kex(out, selected.strict)
+}
+
+exchange-init = (state transport, client bool, initiate bool) (out transport, local-init []byte, remote-init []byte, selected transport.negotiated) {
+    out = state
+    local-init = []
+    remote-init = []
+    out, local-init = make-local-init(out, client)
+    out.status != 0 -> return
+    initiate -> {
+        out = transport.send-packet(out, local-init)
+        out.status != 0 -> return
+    }
+    out = transport.recv-packet(out)
+    out.status != 0 -> return
+    out, remote-init, selected = accept-init(out, client)
+    out.status != 0 -> return
+    ! initiate -> {
+        out = transport.send-packet(out, local-init)
+        out.status != 0 -> return
+    }
+}
+
+receive-ext-info = (state transport, expected bool) (out transport) {
+    out = state
+    expected -> {
+        out = transport.recv-packet(out)
+        out.status != 0 -> return
+        out = transport.accept-ext-info(out)
+        out.status != 0 -> return
+    }
+    out = transport.finish-kex(out)
+}
+
+pin-host-key = (state transport, blob []byte) (out transport, accepted bool) {
+    out = state
+    accepted = true
+    out.host-key.len() == 0 -> {
+        out.host-key = transport.own-bytes(blob)
+        return
+    }
+    crypto.constant-time-eq(out.host-key, blob) == false -> {
+        out = transport.fail(out, 'kex: host key changed during rekey')
+        accepted = false
+    }
+}
+
+rekey-state = (state transport) (out transport, ready bool) {
+    out = state
+    ready = false
+    out.status != 0 || out.kex-active || out.session-id.len() != 32 -> return
+    out.cipher-in == 'none' || out.cipher-out == 'none' -> {
+        out = transport.fail(out, 'kex: rekey requires active transport keys')
+        return
+    }
+    ready = true
+}
+
+complete-client = (state transport, host str, port i64, known-hosts str, local-init []byte, remote-init []byte, selected transport.negotiated, initial bool) (out transport) {
+    out = state
+    local-opt = kex.generate-ephemeral()
+    local-key ephemeral
+    local-opt: {
+        ok -> {
+            local-key = it
+            _
+        }
+
+        -> {
+            out = transport.fail(out, 'kex: ephemeral entropy unavailable')
+            return
+        }
+    }
+    offer-opt = kex.client-offer(local-key)
+    offer []byte = []
+    offer-opt: {
+        ok -> {
+            offer = it
+            _
+        }
+
+        -> {
+            local-key.leave()
+            out = transport.fail(out, 'kex: invalid client ephemeral key')
+            return
+        }
+    }
+    out = transport.send-packet(out, offer)
+    out.status != 0 -> {
+        local-key.leave()
+        return
+    }
+    out = transport.recv-packet(out)
+    out.status != 0 -> {
+        local-key.leave()
+        return
+    }
+    transport.message-type(out) != MSG-KEX-ECDH-REPLY -> {
+        local-key.leave()
+        out = transport.fail(out, 'kex: expected ECDH_REPLY')
+        return
+    }
+    accepted-opt = kex.client-accept(out.payload, local-key, out.local-version, out.remote-version, local-init, remote-init, selected)
+    accepted client-result
+    accepted-opt: {
+        ok -> {
+            accepted = it
+            _
+        }
+
+        -> {
+            local-key.leave()
+            out = transport.fail(out, 'kex: peer host key rejected')
+            return
+        }
+    }
+    out, host-accepted = pin-host-key(out, accepted.host-key.blob)
+    ! host-accepted -> {
+        crypto.wipe(accepted.shared)
+        local-key.leave()
+        return
+    }
+    known-host-status(accepted.host-key, known-hosts, host, port) != 1 -> {
+        crypto.wipe(accepted.shared)
+        local-key.leave()
+        out = transport.fail(out, 'kex: host key is not trusted')
+        return
+    }
+    session-id = accepted.exchange-hash
+    out.session-id.len() == 32 -> session-id = transport.own-bytes(out.session-id)
+    material-opt = kex.derive-keys(accepted.shared, accepted.exchange-hash, session-id, selected)
+    crypto.wipe(accepted.shared)
+    material key-material
+    material-opt: {
+        ok -> {
+            material = it
+            _
+        }
+
+        -> {
+            local-key.leave()
+            out = transport.fail(out, 'kex: key derivation failed')
+            return
+        }
+    }
+    crypto.wipe(out.session-id)
+    out.session-id = transport.own-bytes(session-id)
+    out = transport.send-newkeys(out)
+    out.status == 0 -> out = kex.install-client-out(out, selected, material)
+    out.status == 0 && initial && selected.ext-info-s -> out = transport.send-ext-info(out)
+    out.status == 0 -> out = transport.recv-packet(out)
+    out.status == 0 -> out = transport.accept-newkeys(out)
+    out.status == 0 -> out = kex.install-client-in(out, selected, material)
+    out.status == 0 -> out = receive-ext-info(out, initial && selected.ext-info-s)
+    material.leave()
+    local-key.leave()
+}
+
+kex.client-handshake = (state transport, host str, port i64, known-hosts str) (out transport) {
+    out = state
+    out = transport.exchange-identification(out)
+    out.status != 0 -> return
+    local-init []byte = []
+    remote-init []byte = []
+    selected transport.negotiated
+    out, local-init, remote-init, selected = exchange-init(out, true, true)
+    out.status != 0 -> return
+    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, true)
+}
+
+kex.client-rekey = (state transport, host str, port i64, known-hosts str) (out transport) {
+    out = state
+    out, ready = rekey-state(out)
+    ! ready -> return
+    local-init []byte = []
+    remote-init []byte = []
+    selected transport.negotiated
+    out, local-init, remote-init, selected = exchange-init(out, true, true)
+    out.status != 0 -> return
+    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, false)
+}
+
+kex.client-respond = (state transport, host str, port i64, known-hosts str) (out transport) {
+    out = state
+    out, ready = rekey-state(out)
+    ! ready -> return
+    local-init []byte = []
+    remote-init []byte = []
+    selected transport.negotiated
+    out, local-init, remote-init, selected = exchange-init(out, true, false)
+    out.status != 0 -> return
+    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, false)
+}
+
+complete-server = (state transport, host keys.private-key, local-init []byte, remote-init []byte, selected transport.negotiated, initial bool) (out transport) {
+    out = state
+    out = transport.recv-packet(out)
+    out.status != 0 -> return
+    transport.message-type(out) != MSG-KEX-ECDH-INIT -> {
+        out = transport.fail(out, 'kex: expected ECDH_INIT')
+        return
+    }
+    client-public-opt = kex.parse-client-offer(out.payload)
+    client-public []byte = []
+    client-public-opt: {
+        ok -> {
+            client-public = it
+            _
+        }
+
+        -> {
+            out = transport.fail(out, 'kex: malformed client ephemeral key')
+            return
+        }
+    }
+    local-opt = kex.generate-ephemeral()
+    local-key ephemeral
+    local-opt: {
+        ok -> {
+            local-key = it
+            _
+        }
+
+        -> {
+            out = transport.fail(out, 'kex: ephemeral entropy unavailable')
+            return
+        }
+    }
+    reply-opt, shared, hash = kex.server-reply(host, client-public, local-key, out.remote-version, out.local-version, remote-init, local-init, selected)
+    reply []byte = []
+    reply-opt: {
+        ok -> {
+            reply = it
+            _
+        }
+
+        -> {
+            crypto.wipe(shared)
+            local-key.leave()
+            out = transport.fail(out, 'kex: server reply generation failed')
+            return
+        }
+    }
+    out, host-accepted = pin-host-key(out, host.public-blob)
+    ! host-accepted -> {
+        crypto.wipe(shared)
+        local-key.leave()
+        return
+    }
+    session-id = hash
+    out.session-id.len() == 32 -> session-id = transport.own-bytes(out.session-id)
+    material-opt = kex.derive-keys(shared, hash, session-id, selected)
+    crypto.wipe(shared)
+    material key-material
+    material-opt: {
+        ok -> {
+            material = it
+            _
+        }
+
+        -> {
+            local-key.leave()
+            out = transport.fail(out, 'kex: key derivation failed')
+            return
+        }
+    }
+    crypto.wipe(out.session-id)
+    out.session-id = transport.own-bytes(session-id)
+    out = transport.send-packet(out, reply)
+    out.status == 0 -> out = transport.send-newkeys(out)
+    out.status == 0 -> out = kex.install-server-out(out, selected, material)
+    out.status == 0 && initial && selected.ext-info-c -> out = transport.send-ext-info(out)
+    out.status == 0 -> out = transport.recv-packet(out)
+    out.status == 0 -> out = transport.accept-newkeys(out)
+    out.status == 0 -> out = kex.install-server-in(out, selected, material)
+    out.status == 0 -> out = receive-ext-info(out, initial && selected.ext-info-c)
+    material.leave()
+    local-key.leave()
+}
+
+kex.server-handshake = (state transport, host keys.private-key) (out transport) {
+    out = state
+    out = transport.exchange-identification(out)
+    out.status != 0 -> return
+    local-init []byte = []
+    remote-init []byte = []
+    selected transport.negotiated
+    out, local-init, remote-init, selected = exchange-init(out, false, true)
+    out.status != 0 -> return
+    out = complete-server(out, host, local-init, remote-init, selected, true)
+}
+
+kex.server-rekey = (state transport, host keys.private-key) (out transport) {
+    out = state
+    out, ready = rekey-state(out)
+    ! ready -> return
+    local-init []byte = []
+    remote-init []byte = []
+    selected transport.negotiated
+    out, local-init, remote-init, selected = exchange-init(out, false, true)
+    out.status != 0 -> return
+    out = complete-server(out, host, local-init, remote-init, selected, false)
+}
+
+kex.server-respond = (state transport, host keys.private-key) (out transport) {
+    out = state
+    out, ready = rekey-state(out)
+    ! ready -> return
+    local-init []byte = []
+    remote-init []byte = []
+    selected transport.negotiated
+    out, local-init, remote-init, selected = exchange-init(out, false, false)
+    out.status != 0 -> return
+    out = complete-server(out, host, local-init, remote-init, selected, false)
+}

@@ -1,0 +1,62 @@
+# nossh/src/ssh/crypto
+# nossh/src/ssh/random
+
+has-nonzero = (data []byte) (yes bool) {
+    yes = false
+    i <- data: {
+        i != 0 -> {
+            yes = true
+            return
+        }
+    }
+}
+
+main-fn = () {
+    pass = 1
+    invalid = random.random-bytes(0)
+    invalid: {
+        ok -> pass = 0
+
+        -> _
+    }
+    first-opt = random.random-bytes(32)
+    first []byte = []
+    first-opt: {
+        ok -> first = it
+
+        -> pass = 0
+    }
+    second-opt = random.random-bytes(32)
+    second []byte = []
+    second-opt: {
+        ok -> second = it
+
+        -> pass = 0
+    }
+    first.len() == 32 && second.len() == 32 -> pass = pass
+    first.len() != 32 || second.len() != 32 -> pass = 0
+    has-nonzero(first) -> pass = pass
+    has-nonzero(first) == false -> pass = 0
+    has-nonzero(second) -> pass = pass
+    has-nonzero(second) == false -> pass = 0
+    crypto.constant-time-eq(first, second) == false -> pass = pass
+    crypto.constant-time-eq(first, second) -> pass = 0
+    expanded-opt = random.drbg-generate(64)
+    expanded []byte = []
+    expanded-opt: {
+        ok -> expanded = it
+
+        -> pass = 0
+    }
+    expanded.len() == 64 -> pass = pass
+    expanded.len() != 64 -> pass = 0
+    has-nonzero(expanded) -> pass = pass
+    has-nonzero(expanded) == false -> pass = 0
+    first.fill(0)
+    second.fill(0)
+    expanded.fill(0)
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

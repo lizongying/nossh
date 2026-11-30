@@ -1,0 +1,57 @@
+; Immutable modern SSH algorithm profile
+KEX = 'curve25519-sha256,curve25519-sha256@libssh.org'
+HOST-KEYS = 'ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256'
+CIPHERS-C = 'aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes256-ctr'
+CIPHERS-S = 'aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes256-ctr'
+MACS = 'hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com'
+COMPRESSION = 'none'
+LANGUAGES = ''
+EXT-C = 'ext-info-c'
+EXT-S = 'ext-info-s'
+STRICT-C = 'kex-strict-c-v00@openssh.com'
+STRICT-S = 'kex-strict-s-v00@openssh.com'
+SERVER-SIG-ALGS = 'ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256'
+
+has-name = (list str, name str) (yes bool) {
+    yes = false
+    names = list.split(',')
+    i <- names: {
+        i == name -> yes = true
+    }
+}
+
+choose = (client str, server str, fallback str) (out str) {
+    out = fallback
+    names = client.split(',')
+    i <- names: {
+        out != '' -> return
+        has-name(server, i) -> out = i
+    }
+}
+
+cipher-key-len = (name str) (n i64) {
+    n = 0
+    name.starts-with('aes128-') -> n = 16
+    name.starts-with('aes256-') -> n = 32
+}
+
+cipher-iv-len = (name str) (n i64) {
+    n = 16
+    name.ends-with('-gcm@openssh.com') -> n = 12
+}
+
+is-gcm = (name str) (yes bool) {
+    yes = name.ends-with('-gcm@openssh.com')
+}
+
+supported-cipher = (name str) (yes bool) {
+    yes = name == 'aes128-gcm@openssh.com' || name == 'aes256-gcm@openssh.com' || name == 'aes128-ctr' || name == 'aes256-ctr'
+}
+
+mac-len = (name str) (n i64) {
+    n = 0
+    name == 'hmac-sha2-256' -> n = 32
+    name == 'hmac-sha2-512' -> n = 64
+    name == 'hmac-sha2-256-etm@openssh.com' -> n = 32
+    name == 'hmac-sha2-512-etm@openssh.com' -> n = 64
+}

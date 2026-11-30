@@ -1,0 +1,960 @@
+# nossh/src/ssh/algorithms
+# nossh/src/ssh/crypto
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+# nossh/src/ssh/random
+# nossh/src/ssh/wire
+
+; SSH-2 transport state. Packet I/O uses the nonblocking POSIX seam with bounded
+; poll deadlines; protocol state remains explicit and single-owner.
+MSG-DISCONNECT = 1
+MSG-IGNORE = 2
+MSG-UNIMPLEMENTED = 3
+MSG-DEBUG = 4
+MSG-SERVICE-REQUEST = 5
+MSG-SERVICE-ACCEPT = 6
+MSG-KEXINIT = 20
+MSG-NEWKEYS = 21
+MSG-EXT-INFO = 7
+
+transport {
+    fd i32
+    client bool
+    local-version str
+    remote-version str
+    send-seq u64
+    recv-seq u64
+    cipher-in str
+    cipher-out str
+    key-in []byte
+    iv-in []byte
+    mac-in []byte
+    counter-in []byte
+    key-out []byte
+    iv-out []byte
+    mac-out []byte
+    counter-out []byte
+    session-id []byte
+    strict bool
+    kex-active bool
+    kex-in-ready bool
+    kex-out-ready bool
+    rekey-bytes-in i64
+    rekey-bytes-out i64
+    last-kex-ms i64
+    host-key []byte
+    server-sig-algs str
+    payload []byte
+    status i64
+    last-error str
+}
+
+kex-offer {
+    kex str
+    host-keys str
+    cipher-c2s str
+    cipher-s2c str
+    mac-c2s str
+    mac-s2c str
+    compression-c2s str
+    compression-s2c str
+    language-c2s str
+    language-s2c str
+    first-follows bool
+    strict bool
+}
+
+negotiated {
+    kex str
+    host-key str
+    cipher-c2s str
+    cipher-s2c str
+    mac-c2s str
+    mac-s2c str
+    compression str
+    strict bool
+    ext-info-c bool
+    ext-info-s bool
+}
+
+transport.own-bytes = (data []byte) (out []byte) {
+    out = with-cap(data.len())
+    i <- data: {
+        out.push(i)
+    }
+}
+
+strict-message-allowed = (message i64) (yes bool) {
+    yes = message == MSG-DISCONNECT || message == MSG-EXT-INFO || message == MSG-KEXINIT || message == MSG-NEWKEYS || message == 30 || message == 31
+}
+
+transport {
+    leave
+}
+
+transport.leave = () {
+    crypto.wipe(.key-in)
+    crypto.wipe(.iv-in)
+    crypto.wipe(.mac-in)
+    crypto.wipe(.counter-in)
+    crypto.wipe(.key-out)
+    crypto.wipe(.iv-out)
+    crypto.wipe(.mac-out)
+    crypto.wipe(.counter-out)
+    crypto.wipe(.session-id)
+    crypto.wipe(.host-key)
+    crypto.wipe(.payload)
+    posix.close-fd(.fd)
+    .fd = -1
+}
+
+transport.init = (fd i32, client bool) (out transport) {
+    out.fd = fd
+    out.client = client
+    out.local-version = 'SSH-2.0-nossh_0.1'
+    out.remote-version = ''
+    out.send-seq = 0
+    out.recv-seq = 0
+    out.cipher-in = 'none'
+    out.cipher-out = 'none'
+    out.key-in = []
+    out.iv-in = []
+    out.mac-in = []
+    out.counter-in = []
+    out.key-out = []
+    out.iv-out = []
+    out.mac-out = []
+    out.counter-out = []
+    out.session-id = []
+    out.strict = false
+    out.kex-active = false
+    out.kex-in-ready = false
+    out.kex-out-ready = false
+    out.rekey-bytes-in = 0
+    out.rekey-bytes-out = 0
+    out.last-kex-ms = 0
+    out.host-key = []
+    out.server-sig-algs = ''
+    out.payload = []
+    out.status = 0
+    out.last-error = ''
+}
+
+transport.fail = (state transport, message str) (out transport) {
+    out = state
+    out.status = -1
+    out.last-error = message
+}
+
+next-seq = (value u64) (out u64) {
+    low = (value & 4294967295) + 1
+    high = value >> 32
+    low == 4294967296 -> {
+        low = 0
+        high = high + 1
+    }
+    out = (high << 32) | low
+}
+
+valid-identification = (data []byte) (yes bool) {
+    yes = false
+    data.len() < 8 || data.len() > 255 -> return
+    prefix = 'SSH-2.0-'.to-bytes()
+    data.len() < prefix.len() -> return
+    i <- [0..prefix.len()): {
+        value = data[i]: {
+            ok -> it
+
+            -> return
+        }
+        expected = prefix[i]: {
+            ok -> it
+
+            -> return
+        }
+        value != expected -> return
+    }
+    i <- [0..data.len()): {
+        value = data[i]: {
+            ok -> it
+
+            -> return
+        }
+        value < 32 || value > 126 -> return
+    }
+    yes = true
+}
+
+valid-banner = (data []byte) (yes bool) {
+    yes = true
+    data.len() == 0 || data.len() > 1024 -> {
+        yes = false
+        return
+    }
+    i <- [0..data.len()): {
+        value = data[i]: {
+            ok -> it
+
+            -> return
+        }
+        (value < 32 || value > 126) && value != 9 -> {
+            yes = false
+            return
+        }
+    }
+}
+
+transport.exchange-identification = (state transport) (out transport) {
+    out = state
+    out.status = -1
+    out.local-version.len() < 8 -> {
+        out.last-error = 'transport: invalid local identification'
+        return
+    }
+    line []byte = with-cap(limits.add-i64(out.local-version.len(), 2))
+    line.extend(out.local-version.to-bytes())
+    line.push(13)
+    line.push(10)
+    posix.write-all(out.fd, line, limits.HANDSHAKE-TIMEOUT-MS) == false -> {
+        out.last-error = 'transport: identification write failed'
+        return
+    }
+    banners = 0
+    !! {
+        remote-opt = posix.read-line(out.fd, 1024, limits.HANDSHAKE-TIMEOUT-MS)
+        remote = remote-opt: {
+            ok -> it
+
+            -> {
+                out.last-error = 'transport: identification read failed'
+                return
+            }
+        }
+        valid-identification(remote) -> {
+            out.remote-version = remote.to-str()
+            out.status = 0
+            return
+        }
+        valid-banner(remote) == false -> {
+            out.last-error = 'transport: invalid identification'
+            return
+        }
+        banners = limits.add-i64(banners, 1)
+        banners > 32 -> {
+            out.last-error = 'transport: too many identification banners'
+            return
+        }
+    }
+}
+
+transport.set-in-keys = (state transport, cipher str, key []byte, iv []byte, mac []byte, counter []byte) (out transport) {
+    out = state
+    out.status = -1
+    algorithms.supported-cipher(cipher) == false -> {
+        out.last-error = 'transport: unsupported inbound cipher'
+        return
+    }
+    algorithms.is-gcm(cipher) -> {
+        key.len() != 16 && key.len() != 32 -> return
+        iv.len() != 12 -> return
+        counter.len() != 0 -> return
+    }
+    algorithms.is-gcm(cipher) == false -> {
+        key.len() != 16 && key.len() != 32 -> return
+        iv.len() != 16 -> return
+        counter.len() != 16 -> return
+        mac.len() != 32 && mac.len() != 64 -> return
+    }
+    new-key = own-bytes(key)
+    new-iv = own-bytes(iv)
+    new-mac = own-bytes(mac)
+    new-counter = own-bytes(counter)
+    crypto.wipe(out.key-in)
+    crypto.wipe(out.iv-in)
+    crypto.wipe(out.mac-in)
+    crypto.wipe(out.counter-in)
+    out.cipher-in = cipher
+    out.key-in = new-key
+    out.iv-in = new-iv
+    out.mac-in = new-mac
+    out.counter-in = new-counter
+    out.recv-seq = 0
+    out.rekey-bytes-in = 0
+    out.kex-in-ready = true
+    out.status = 0
+}
+
+transport.set-out-keys = (state transport, cipher str, key []byte, iv []byte, mac []byte, counter []byte) (out transport) {
+    out = state
+    out.status = -1
+    algorithms.supported-cipher(cipher) == false -> {
+        out.last-error = 'transport: unsupported outbound cipher'
+        return
+    }
+    algorithms.is-gcm(cipher) -> {
+        key.len() != 16 && key.len() != 32 -> return
+        iv.len() != 12 -> return
+        counter.len() != 0 -> return
+    }
+    algorithms.is-gcm(cipher) == false -> {
+        key.len() != 16 && key.len() != 32 -> return
+        iv.len() != 16 -> return
+        counter.len() != 16 -> return
+        mac.len() != 32 && mac.len() != 64 -> return
+    }
+    new-key = own-bytes(key)
+    new-iv = own-bytes(iv)
+    new-mac = own-bytes(mac)
+    new-counter = own-bytes(counter)
+    crypto.wipe(out.key-out)
+    crypto.wipe(out.iv-out)
+    crypto.wipe(out.mac-out)
+    crypto.wipe(out.counter-out)
+    out.cipher-out = cipher
+    out.key-out = new-key
+    out.iv-out = new-iv
+    out.mac-out = new-mac
+    out.counter-out = new-counter
+    out.send-seq = 0
+    out.rekey-bytes-out = 0
+    out.kex-out-ready = true
+    out.status = 0
+}
+
+transport.rekey-needed = (state transport, now-ms i64) (needed bool) {
+    needed = false
+    state.status != 0 || state.kex-active -> return
+    state.cipher-in == 'none' || state.cipher-out == 'none' -> return
+    state.rekey-bytes-in >= limits.REKEY-BYTE-LIMIT -> needed = true
+    state.rekey-bytes-out >= limits.REKEY-BYTE-LIMIT -> needed = true
+    state.send-seq >= limits.MAX-PACKET-SEQUENCE -> needed = true
+    state.recv-seq >= limits.MAX-PACKET-SEQUENCE -> needed = true
+    state.last-kex-ms > 0 && now-ms >= state.last-kex-ms -> {
+        limits.sub-i64(now-ms, state.last-kex-ms) >= limits.REKEY-TIME-LIMIT-MS -> needed = true
+    }
+}
+
+transport.begin-kex = (state transport, strict bool) (out transport) {
+    out = state
+    out.strict = out.strict || strict
+    out.kex-active = true
+    out.kex-in-ready = false
+    out.kex-out-ready = false
+    out.status = 0
+}
+
+padding-length = (payload-len i64, cipher str) (out i64) {
+    out = -1
+    algorithms.is-gcm(cipher) -> {
+        padding = 4
+        (padding < 256) {
+            (limits.add-i64(limits.add-i64(payload-len, 1), padding) % 16) == 0 -> {
+                out = padding
+                return
+            }
+            padding = limits.add-i64(padding, 1)
+        }
+        return
+    }
+    cipher == 'none' -> {
+        padding = 4
+        (padding < 256) {
+            (limits.add-i64(limits.add-i64(payload-len, 5), padding) % 8) == 0 -> {
+                out = padding
+                return
+            }
+            padding = limits.add-i64(padding, 1)
+        }
+        return
+    }
+    padding = 4
+    (padding < 256) {
+        (limits.add-i64(limits.add-i64(payload-len, 1), padding) % 16) == 0 -> {
+            out = padding
+            return
+        }
+        padding = limits.add-i64(padding, 1)
+    }
+}
+
+transport.send-packet = (state transport, payload []byte) (out transport) {
+    out = state
+    out.status = -1
+    payload.len() == 0 || payload.len() > limits.MAX-PACKET -> {
+        out.last-error = 'transport: invalid outbound payload size'
+        return
+    }
+    out.kex-active == false && out.send-seq >= limits.MAX-PACKET-SEQUENCE -> {
+        out.last-error = 'transport: rekey required before sequence reuse'
+        return
+    }
+    message = payload.load-le-u32(0).to-i64() & 255
+    out.strict && out.kex-active && strict-message-allowed(message) == false -> {
+        out.last-error = 'transport: strict KEX message violation'
+        return
+    }
+    pad-len = padding-length(payload.len(), out.cipher-out)
+    pad-len < 4 -> {
+        out.last-error = 'transport: padding calculation failed'
+        return
+    }
+    padding-opt = random.random-bytes(pad-len)
+    padding = padding-opt: {
+        ok -> it
+
+        -> {
+            out.last-error = 'transport: padding entropy unavailable'
+            return
+        }
+    }
+    inner []byte = with-cap(limits.add-i64(limits.add-i64(payload.len(), 1), pad-len))
+    inner.push(pad-len)
+    inner.extend(payload)
+    inner.extend(padding)
+    inner.len() > limits.MAX-PACKET -> {
+        out.last-error = 'transport: outbound packet too large'
+        return
+    }
+    packet-length u32 = inner.len() & 4294967295
+
+    frame []byte = with-cap(limits.add-i64(inner.len(), 36))
+    frame = wire.write-u32(frame, packet-length)
+
+    out.cipher-out == 'none' -> frame.extend(inner)
+
+    algorithms.is-gcm(out.cipher-out) -> {
+        sealed-opt = crypto.seal-gcm(out.key-out, out.iv-out, out.send-seq, packet-length, inner)
+        sealed = sealed-opt: {
+            ok -> it
+
+            -> {
+                out.last-error = 'transport: GCM seal failed'
+                return
+            }
+        }
+        frame.extend(sealed)
+    }
+    out.cipher-out != 'none' && algorithms.is-gcm(out.cipher-out) == false -> {
+        frame = []
+        digest = 'hmac-sha2-256'
+        out.mac-out.len() == 64 -> digest = 'hmac-sha2-512'
+        sealed-opt, counter = crypto.seal-ctr(out.key-out, out.mac-out, digest, out.send-seq, packet-length, inner, out.counter-out)
+        sealed = sealed-opt: {
+            ok -> it
+
+            -> {
+                out.last-error = 'transport: CTR seal failed'
+                return
+            }
+        }
+        out.counter-out = counter
+        frame.extend(sealed)
+    }
+
+    posix.write-all(out.fd, frame, limits.HANDSHAKE-TIMEOUT-MS) == false -> {
+        out.last-error = 'transport: packet write failed'
+        return
+    }
+    out.send-seq = next-seq(out.send-seq)
+    out.rekey-bytes-out = limits.add-i64(out.rekey-bytes-out, frame.len())
+    out.status = 0
+}
+
+payload-of-inner = (inner []byte, block i64, encrypted bool) (out ?[]byte) {
+    out = err('transport: invalid packet padding')
+    inner.len() < 6 -> return
+    pad-len-opt = inner[0]
+    pad-len byte = 0
+    pad-len-opt: {
+        ok -> {
+            pad-len = it
+            _
+        }
+
+        -> return
+    }
+    pad = pad-len.to-i64()
+
+    pad < 4 -> return
+    payload-len = limits.sub-i64(limits.sub-i64(inner.len(), 1), pad)
+    payload-len < 1 -> return
+    encrypted -> {
+        inner.len() % 16 != 0 -> return
+    }
+    ! encrypted -> {
+        limits.add-i64(inner.len(), 4) % block != 0 -> return
+    }
+    out = inner.slice(1, limits.add-i64(1, payload-len))
+}
+
+transport.recv-packet = (state transport) (out transport) {
+    out = state
+    out.status = -1
+    out.kex-active == false && out.recv-seq >= limits.MAX-PACKET-SEQUENCE -> {
+        out.last-error = 'transport: rekey required before sequence reuse'
+        return
+    }
+    crypto.wipe(out.payload)
+    out.payload = []
+    inner-opt ?[]byte = nil
+    packet-length u32 = 0
+    length = 0
+    wire-len = 0
+    out.cipher-in != 'none' && algorithms.is-gcm(out.cipher-in) == false -> {
+        mac-name = 'hmac-sha2-256'
+        out.mac-in.len() == 64 -> mac-name = 'hmac-sha2-512'
+        mac-len = algorithms.mac-len(mac-name)
+        mac-len != out.mac-in.len() -> {
+            out.last-error = 'transport: invalid MAC key length'
+            return
+        }
+        header-opt = posix.read-exact(out.fd, 4, limits.HANDSHAKE-TIMEOUT-MS)
+        header = header-opt: {
+            ok -> it
+
+            -> {
+                out.last-error = 'transport: CTR packet header read failed'
+                return
+            }
+        }
+        length-opt, header-pos = wire.read-u32(header, 0)
+        length-opt: {
+            ok -> packet-length = it
+
+            -> {
+                out.last-error = 'transport: invalid CTR packet length'
+                return
+            }
+        }
+        header-pos != 4 -> return
+        length = packet-length.to-i64()
+        length < 12 || length > limits.MAX-PACKET || length % 16 != 0 -> {
+            out.last-error = 'transport: CTR packet length out of bounds'
+            return
+        }
+        cipher-len = limits.add-i64(length, 4)
+        rest-len = limits.add-i64(length, mac-len)
+        rest-opt = posix.read-exact(out.fd, rest-len, limits.HANDSHAKE-TIMEOUT-MS)
+        rest = rest-opt: {
+            ok -> it
+
+            -> {
+                out.last-error = 'transport: CTR packet read failed'
+                return
+            }
+        }
+        cipher []byte = with-cap(cipher-len)
+        cipher.extend(header)
+        cipher.extend(rest.slice(0, length))
+        tag = rest.slice(length, rest.len())
+        digest = 'hmac-sha2-256'
+        mac-len == 64 -> digest = 'hmac-sha2-512'
+        opened-opt, counter = crypto.open-ctr(out.key-in, out.mac-in, digest, out.recv-seq, cipher, tag, out.counter-in)
+        out.counter-in = counter
+        inner-opt = opened-opt
+        wire-len = limits.add-i64(cipher-len, mac-len)
+    }
+    out.cipher-in == 'none' || algorithms.is-gcm(out.cipher-in) -> {
+        header-opt = posix.read-exact(out.fd, 4, limits.HANDSHAKE-TIMEOUT-MS)
+        header = header-opt: {
+            ok -> it
+
+            -> {
+                out.last-error = 'transport: packet header read failed'
+                return
+            }
+        }
+        length-opt, header-pos = wire.read-u32(header, 0)
+        length-opt: {
+            ok -> packet-length = it
+
+            -> {
+                out.last-error = 'transport: invalid packet length'
+                return
+            }
+        }
+        header-pos != 4 -> return
+        length = packet-length.to-i64()
+        length < 6 || length > limits.MAX-PACKET -> {
+            out.last-error = 'transport: packet length out of bounds'
+            return
+        }
+        out.cipher-in == 'none' -> {
+            inner-opt = posix.read-exact(out.fd, length, limits.HANDSHAKE-TIMEOUT-MS)
+            wire-len = limits.add-i64(length, 4)
+        }
+        algorithms.is-gcm(out.cipher-in) -> {
+            length % 16 != 0 -> {
+                out.last-error = 'transport: invalid GCM packet length'
+                return
+            }
+            sealed-opt = posix.read-exact(out.fd, limits.add-i64(length, 16), limits.HANDSHAKE-TIMEOUT-MS)
+            sealed = sealed-opt: {
+                ok -> it
+
+                -> {
+                    out.last-error = 'transport: GCM packet read failed'
+                    return
+                }
+            }
+            opened-opt = crypto.open-gcm(out.key-in, out.iv-in, out.recv-seq, packet-length, sealed)
+            inner-opt = opened-opt
+            wire-len = limits.add-i64(length, 20)
+        }
+    }
+    inner = inner-opt: {
+        ok -> it
+
+        -> {
+            out.last-error = 'transport: packet authentication failed'
+            return
+        }
+    }
+    block = 8
+    out.cipher-in == 'none' == false -> block = 16
+    payload-opt = payload-of-inner(inner, block, out.cipher-in != 'none')
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            out.last-error = 'transport: malformed packet payload'
+            return
+        }
+    }
+    message = payload.load-le-u32(0).to-i64() & 255
+    out.strict && out.kex-active && strict-message-allowed(message) == false -> {
+        out.last-error = 'transport: strict KEX message violation'
+        return
+    }
+    out.payload = own-bytes(payload)
+    out.recv-seq = next-seq(out.recv-seq)
+    out.rekey-bytes-in = limits.add-i64(out.rekey-bytes-in, wire-len)
+    out.status = 0
+}
+
+transport.message-type = (state transport) (message i64) {
+    message = -1
+    state.payload.len() == 0 -> return
+    message = state.payload.load-le-u32(0).to-i64() & 255
+}
+
+transport.send-newkeys = (state transport) (out transport) {
+    out = state
+    packet []byte = with-cap(1)
+    packet.push(MSG-NEWKEYS)
+    out = send-packet(out, packet)
+}
+
+transport.accept-newkeys = (state transport) (out transport) {
+    out = state
+    out.status = -1
+    message-type(out) != MSG-NEWKEYS -> {
+        out.last-error = 'transport: expected NEWKEYS'
+        return
+    }
+    out.payload.len() != 1 -> {
+        out.last-error = 'transport: malformed NEWKEYS'
+        return
+    }
+    out.status = 0
+}
+
+transport.ext-info-payload = (server bool) (out ?[]byte) {
+    out = err('transport: invalid EXT-INFO role')
+    count = 0
+    server -> count = 1
+    packet []byte = with-cap(128)
+    packet.push(MSG-EXT-INFO)
+    packet = wire.write-u32(packet, count)
+    server -> {
+        packet = wire.write-string(packet, 'server-sig-algs')
+        packet = wire.write-string(packet, algorithms.SERVER-SIG-ALGS)
+    }
+    out = packet
+}
+
+transport.send-ext-info = (state transport) (out transport) {
+    out = state
+    packet-opt = transport.ext-info-payload(out.client == false)
+    packet []byte = []
+    packet-opt: {
+        ok -> packet = it
+
+        -> {
+            out = transport.fail(out, 'transport: EXT-INFO encoding failed')
+            return
+        }
+    }
+    out = send-packet(out, packet)
+}
+
+transport.accept-ext-info = (state transport) (out transport) {
+    out = state
+    out.status = -1
+    message-type(out) != MSG-EXT-INFO -> {
+        out.last-error = 'transport: expected EXT-INFO'
+        return
+    }
+    count-opt, pos = wire.read-u32(out.payload, 1)
+    count = count-opt: {
+        ok -> it
+
+        -> return
+    }
+    count > 128 -> return
+    i <- [0..count): {
+        name-opt, pos = wire.read-string(out.payload, pos, 64)
+        name = name-opt: {
+            ok -> it
+
+            -> return
+        }
+        name.len() == 0 -> return
+        data-opt, pos = wire.read-string(out.payload, pos, limits.MAX-STRING)
+        data = data-opt: {
+            ok -> it
+
+            -> return
+        }
+        out.client == false && name == 'server-sig-algs' -> out.server-sig-algs = data
+    }
+    pos != out.payload.len() -> return
+    out.status = 0
+}
+
+transport.finish-kex = (state transport) (out transport) {
+    out = state
+    ! out.kex-in-ready || ! out.kex-out-ready -> {
+        out = transport.fail(out, 'transport: incomplete directional key activation')
+        return
+    }
+    out.kex-active = false
+    out.last-kex-ms = time.now-ms()
+    out.status = 0
+}
+
+transport.send-disconnect = (state transport, reason u32, description str) (out transport) {
+    out = state
+    packet []byte = with-cap(limits.add-i64(description.len(), 16))
+    packet.push(MSG-DISCONNECT)
+    packet = wire.write-u32(packet, reason)
+    packet = wire.write-string(packet, description)
+    packet = wire.write-string(packet, '')
+    out = send-packet(out, packet)
+}
+
+transport.send-ignore = (state transport, text str) (out transport) {
+    out = state
+    packet []byte = with-cap(limits.add-i64(text.len(), 8))
+    packet.push(MSG-IGNORE)
+    packet = wire.write-string(packet, text)
+    out = send-packet(out, packet)
+}
+
+make-kex-list = (client bool) (out str) {
+    out = algorithms.KEX
+    client -> out = out - ',' - algorithms.EXT-C - ',' - algorithms.STRICT-C
+    ! client -> out = out - ',' - algorithms.EXT-S - ',' - algorithms.STRICT-S
+}
+
+transport.kex-init-payload = (client bool) (out ?[]byte) {
+    out = err('transport: KEXINIT entropy unavailable')
+    cookie-opt = random.random-bytes(16)
+    cookie = cookie-opt: {
+        ok -> it
+
+        -> return
+    }
+    packet []byte = with-cap(1024)
+    packet.push(MSG-KEXINIT)
+    packet.extend(cookie)
+    packet = wire.write-string(packet, make-kex-list(client))
+    packet = wire.write-string(packet, algorithms.HOST-KEYS)
+    packet = wire.write-string(packet, algorithms.CIPHERS-C)
+    packet = wire.write-string(packet, algorithms.CIPHERS-S)
+    packet = wire.write-string(packet, algorithms.MACS)
+    packet = wire.write-string(packet, algorithms.MACS)
+    packet = wire.write-string(packet, algorithms.COMPRESSION)
+    packet = wire.write-string(packet, algorithms.COMPRESSION)
+    packet = wire.write-string(packet, algorithms.LANGUAGES)
+    packet = wire.write-string(packet, algorithms.LANGUAGES)
+    packet.push(0)
+    packet = wire.write-u32(packet, 0)
+    out = packet
+}
+
+read-kex-name = (data []byte, pos i64) (out ?str, next i64) {
+    out = err('transport: malformed KEXINIT name-list')
+    next = pos
+    text-opt, after = wire.read-string(data, pos, limits.MAX-NAME-LIST)
+    text = text-opt: {
+        ok -> it
+
+        -> return
+    }
+    text.starts-with(',') || text.ends-with(',') || text.contains(',,') -> return
+    text.len() > 0 -> {
+        names = text.split(',')
+        names.len() > 1024 -> return
+    }
+    out = text
+    next = after
+}
+
+transport.parse-kexinit = (payload []byte) (out ?kex-offer) {
+    out = err('transport: malformed KEXINIT')
+    payload.len() < 22 || payload.len() > limits.MAX-NAME-LIST -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-KEXINIT -> return
+    pos = 17
+    offer kex-offer
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.kex = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.host-keys = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.cipher-c2s = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.cipher-s2c = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.mac-c2s = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.mac-s2c = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.compression-c2s = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.compression-s2c = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.language-c2s = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    value-opt, pos = read-kex-name(payload, pos)
+    offer.language-s2c = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    follows-opt = payload[pos]: {
+        ok -> it
+
+        -> return
+    }
+    offer.first-follows = follows-opt != 0
+    reserved-opt, after = wire.read-u32(payload, limits.add-i64(pos, 1))
+    reserved = reserved-opt: {
+        ok -> it
+
+        -> return
+    }
+    reserved != 0 || after != payload.len() -> return
+    offer.strict = algorithms.has-name(offer.kex, algorithms.STRICT-C) || algorithms.has-name(offer.kex, algorithms.STRICT-S)
+    out = offer
+}
+
+transport.negotiate = (remote kex-offer, client bool) (out ?negotiated) {
+    out = err('transport: no common SSH algorithm')
+    result negotiated
+    local-kex = make-kex-list(client)
+    client-kex = local-kex
+    server-kex = remote.kex
+    client-host-keys = algorithms.HOST-KEYS
+    server-host-keys = remote.host-keys
+    client-ciphers = algorithms.CIPHERS-C
+    server-ciphers = remote.cipher-c2s
+    client-ciphers-s2c = algorithms.CIPHERS-S
+    server-ciphers-s2c = remote.cipher-s2c
+    client-macs = algorithms.MACS
+    server-macs = remote.mac-c2s
+    client-macs-s2c = algorithms.MACS
+    server-macs-s2c = remote.mac-s2c
+    client-compression = algorithms.COMPRESSION
+    server-compression = remote.compression-c2s
+    client-compression-s2c = algorithms.COMPRESSION
+    server-compression-s2c = remote.compression-s2c
+    ! client -> {
+        client-kex = remote.kex
+        server-kex = local-kex
+        client-host-keys = remote.host-keys
+        server-host-keys = algorithms.HOST-KEYS
+        client-ciphers = remote.cipher-c2s
+        server-ciphers = algorithms.CIPHERS-C
+        client-ciphers-s2c = remote.cipher-s2c
+        server-ciphers-s2c = algorithms.CIPHERS-S
+        client-macs = remote.mac-c2s
+        server-macs = algorithms.MACS
+        client-macs-s2c = remote.mac-s2c
+        server-macs-s2c = algorithms.MACS
+        client-compression = remote.compression-c2s
+        server-compression = algorithms.COMPRESSION
+        client-compression-s2c = remote.compression-s2c
+        server-compression-s2c = algorithms.COMPRESSION
+    }
+    result.kex = algorithms.choose(client-kex, server-kex, '')
+    result.kex == '' -> return
+    result.host-key = algorithms.choose(client-host-keys, server-host-keys, '')
+    result.host-key == '' -> return
+    result.cipher-c2s = algorithms.choose(client-ciphers, server-ciphers, '')
+    result.cipher-s2c = algorithms.choose(client-ciphers-s2c, server-ciphers-s2c, '')
+    result.cipher-c2s == '' || result.cipher-s2c == '' -> return
+    result.mac-c2s = algorithms.choose(client-macs, server-macs, '')
+    result.mac-s2c = algorithms.choose(client-macs-s2c, server-macs-s2c, '')
+    result.mac-c2s == '' || result.mac-s2c == '' -> return
+    compression-c2s = algorithms.choose(client-compression, server-compression, '')
+    compression-s2c = algorithms.choose(client-compression-s2c, server-compression-s2c, '')
+    compression-c2s != 'none' || compression-s2c != 'none' -> return
+    result.compression = compression-c2s
+    local-strict = algorithms.STRICT-C
+    peer-strict = algorithms.STRICT-S
+    ! client -> {
+        local-strict = algorithms.STRICT-S
+        peer-strict = algorithms.STRICT-C
+    }
+    result.strict = algorithms.has-name(local-kex, local-strict) && algorithms.has-name(remote.kex, peer-strict)
+    client -> {
+        result.ext-info-c = algorithms.has-name(local-kex, algorithms.EXT-C)
+        result.ext-info-s = algorithms.has-name(remote.kex, algorithms.EXT-S)
+    }
+    ! client -> {
+        result.ext-info-c = algorithms.has-name(remote.kex, algorithms.EXT-C)
+        result.ext-info-s = algorithms.has-name(local-kex, algorithms.EXT-S)
+    }
+    out = result
+}

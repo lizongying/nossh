@@ -1,0 +1,85 @@
+name: Release
+
+# Tag push (vX.Y.Z) 或手动触发时发布 GitHub Release：
+#   - body 取 HISTORY.md 首个 "## " 段落（history.sh）
+#   - assets 为多平台 nossh 可执行文件（build-nolang 用 zig 交叉编译）+ checksums
+#
+# nossh 是纯 Nolang CLI（无 SDL/shim 依赖），可像普通 nolang app 一样用
+# build-nolang 在单个 ubuntu runner 上交叉编译 linux/darwin/windows 多平台。
+# 编译器版本与 package.noml / test workflow 一致：v0.4.44。
+#
+# 手动触发用途：给已存在的 tag 补发/补传 assets。tag_name 取
+# inputs.tag || github.ref_name，softprops 会更新该 tag 对应的 Release。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布/更新的 tag（如 v0.1.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Resolve tag and version
+        id: ver
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from HISTORY.md
+        run: |
+          chmod +x history.sh
+          ./history.sh > history.md
+          cat history.md
+
+      - name: Build multi-platform binaries
+        uses: ./.github/actions/build-nolang
+        with:
+          version: '0.4.44'
+          entry: nossh
+          name: nossh
+          targets: >-
+            linux/amd64,
+            linux/arm64,
+            darwin/amd64,
+            darwin/arm64,
+            windows/amd64,
+            windows/arm64
+          cc: zig
+          fail-on-error: 'true'
+          output-dir: dist-release
+          windows-pdb: 'false'
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-release
+          shasum -a 256 nossh-* > checksums-sha256.txt
+          cat checksums-sha256.txt
+          ls -lh
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          body_path: history.md
+          generate_release_notes: false
+          files: |
+            dist-release/nossh-*
+            dist-release/checksums-sha256.txt

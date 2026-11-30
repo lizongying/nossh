@@ -1,0 +1,133 @@
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+
+; OS-entropy CSPRNG and a small HMAC-DRBG expansion layer
+MAX-RANDOM = 8192
+
+os-random = (n i64) (out ?[]byte) {
+    out = err('random: invalid length')
+    n <= 0 || n > MAX-RANDOM -> return
+    data []byte = with-len(n)
+    count = posix.getentropy-some(data)
+    count == n -> {
+        out = data
+        return
+    }
+    data.fill(0)
+    fd = fs.open-read('/dev/urandom')
+    fd < 0 -> {
+        out = err('random: entropy unavailable')
+        return
+    }
+    got = 0
+    (got < n) {
+        count = posix.read-some(fd, data.slice(got, n))
+        count <= 0 -> {
+            data.fill(0)
+            fs.close(fd)
+            out = err('random: short entropy read')
+            return
+        }
+        got = limits.add-i64(got, count)
+    }
+    fs.close(fd)
+    out = data
+}
+
+drbg {
+    key []byte
+    value []byte
+    reseed-counter i64
+}
+
+drbg {
+    leave
+}
+
+drbg.leave = () {
+    .key.fill(0)
+    .value.fill(0)
+}
+
+drbg.update = (seed []byte) {
+    msg []byte = with-cap(limits.add-i64(limits.add-i64(.value.len(), seed.len()), 1))
+    msg.extend(.value)
+    msg.extend(seed)
+    msg.push(0)
+    mac [32]byte = hmac.hmac-sha256(.key, msg)
+    .value = mac.to-vec()
+    msg.clear()
+    msg.extend(.key)
+    msg.extend(.value)
+    mac = hmac.hmac-sha256(.key, msg)
+    .key = mac.to-vec()
+    seed.len() > 0 -> {
+        msg.clear()
+        msg.extend(.value)
+        msg.extend(seed)
+        msg.push(1)
+        mac = hmac.hmac-sha256(.key, msg)
+        .value = mac.to-vec()
+    }
+}
+
+drbg.init = () (ok bool) {
+    ok = false
+    .key = with-len(32)
+    .key.fill(0)
+    .value = with-len(32)
+    .value.fill(0)
+    .reseed-counter = 0
+    seed-opt = os-random(48)
+    seed-opt: {
+        ok -> .update(it)
+
+        -> return
+    }
+    ok = true
+}
+
+drbg.reseed = () (ok bool) {
+    ok = false
+    seed-opt = os-random(48)
+    seed-opt: {
+        ok -> .update(it)
+
+        -> return
+    }
+    .reseed-counter = 0
+    ok = true
+}
+
+drbg.generate = (n i64) (out ?[]byte) {
+    out = err('random: invalid length')
+    n <= 0 || n > MAX-RANDOM -> return
+    .key.len() != 32 || .value.len() != 32 -> return
+    .reseed-counter >= 100000 -> {
+        ok = .reseed()
+        ok == false -> return
+    }
+    data []byte = with-cap(n)
+    (data.len() < n) {
+        mac [32]byte = hmac.hmac-sha256(.key, .value)
+        .value = mac.to-vec()
+        room = limits.sub-i64(n, data.len())
+        room > 32 -> room = 32
+        data.extend(.value.slice(0, room))
+    }
+    .update([])
+    .reseed-counter = limits.add-i64(.reseed-counter, 1)
+    out = data
+}
+
+random-bytes = (n i64) (out ?[]byte) {
+    out = os-random(n)
+}
+
+drbg-generate = (n i64) (out ?[]byte) {
+    out = err('random: initialization failed')
+    state = drbg{}
+    ok = state.init()
+    ok == false -> return
+    out = state.generate(n)
+}

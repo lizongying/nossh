@@ -1,0 +1,211 @@
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+
+; Single-owner nonblocking fd registry. Protocol buffers remain with their owner.
+reactor {
+    fds []i32
+    events []i16
+    deadlines []i64
+    last-ms []i64
+    ready []i64
+    status i64
+}
+
+reactor.init = (capacity i64) (out reactor) {
+    capacity < 1 -> capacity = 1
+    capacity > 4096 -> capacity = 4096
+    out.fds = with-cap(capacity)
+    out.events = with-cap(capacity)
+    out.deadlines = with-cap(capacity)
+    out.last-ms = with-cap(capacity)
+    out.ready = with-cap(capacity)
+    out.status = 0
+}
+
+reactor.count = (state reactor) (n i64) {
+    n = state.fds.len()
+}
+
+reactor.add = (state reactor, fd i32, deadline-ms i64) (out reactor) {
+    out = state
+    out.status = -1
+    fd < 0 -> return
+    out.fds.push(fd)
+    out.events.push(posix.POLL-IN)
+    out.deadlines.push(deadline-ms)
+    out.last-ms.push(time.now-ms())
+    out.status = 0
+}
+
+reactor.find = (state reactor, fd i32) (index i64) {
+    index = -1
+    i <- [0..state.fds.len()): {
+        value = state.fds[i]: {
+            ok -> it
+
+            -> -1
+        }
+        value == fd -> index = i
+    }
+}
+
+reactor.set-events = (state reactor, index i64, events i16) (out reactor) {
+    out = state
+    out.status = -1
+    index < 0 || index >= state.fds.len() -> return
+    fds []i32 = with-cap(state.fds.len())
+    masks []i16 = with-cap(state.events.len())
+    deadlines []i64 = with-cap(state.deadlines.len())
+    last []i64 = with-cap(state.last-ms.len())
+    i <- [0..state.fds.len()): {
+        fd = state.fds[i]: {
+            ok -> it
+
+            -> -1
+        }
+        mask = state.events[i]: {
+            ok -> it
+
+            -> 0
+        }
+        due = state.deadlines[i]: {
+            ok -> it
+
+            -> 0
+        }
+        seen = state.last-ms[i]: {
+            ok -> it
+
+            -> 0
+        }
+        fds.push(fd)
+        i == index -> masks.push(events)
+        i != index -> masks.push(mask)
+        deadlines.push(due)
+        last.push(seen)
+    }
+    out.fds = fds
+    out.events = masks
+    out.deadlines = deadlines
+    out.last-ms = last
+    out.status = 0
+}
+
+reactor.touch = (state reactor, index i64) (out reactor) {
+    out = state
+    out.status = -1
+    index < 0 || index >= state.last-ms.len() -> return
+    values []i64 = with-cap(state.last-ms.len())
+    now = time.now-ms()
+    i <- [0..state.last-ms.len()): {
+        value = state.last-ms[i]: {
+            ok -> it
+
+            -> 0
+        }
+        i == index -> values.push(now)
+        i != index -> values.push(value)
+    }
+    out.last-ms = values
+    out.status = 0
+}
+
+reactor.remove = (state reactor, index i64) (out reactor) {
+    out = state
+    out.status = -1
+    index < 0 || index >= state.fds.len() -> return
+    fds []i32 = with-cap(limits.sub-i64(state.fds.len(), 1))
+    masks []i16 = with-cap(state.events.len())
+    deadlines []i64 = with-cap(state.deadlines.len())
+    last []i64 = with-cap(state.last-ms.len())
+    i <- [0..state.fds.len()): {
+        i == index -> continue
+        fd = state.fds[i]: {
+            ok -> it
+
+            -> -1
+        }
+        mask = state.events[i]: {
+            ok -> it
+
+            -> 0
+        }
+        due = state.deadlines[i]: {
+            ok -> it
+
+            -> 0
+        }
+        seen = state.last-ms[i]: {
+            ok -> it
+
+            -> 0
+        }
+        fds.push(fd)
+        masks.push(mask)
+        deadlines.push(due)
+        last.push(seen)
+    }
+    out.fds = fds
+    out.events = masks
+    out.deadlines = deadlines
+    out.last-ms = last
+    out.status = 0
+}
+
+reactor.expired = (state reactor, now-ms i64) (indexes []i64) {
+    indexes = []
+    i <- [0..state.deadlines.len()): {
+        due = state.deadlines[i]: {
+            ok -> it
+
+            -> 0
+        }
+        due > 0 && due <= now-ms -> indexes.push(i)
+    }
+}
+
+reactor.poll-once = (state reactor, timeout-ms i64) (out reactor) {
+    out = state
+    out.ready = []
+    out.status = -1
+    state.fds.len() == 0 -> {
+        out.status = 0
+        return
+    }
+    wait = timeout-ms
+    now = time.now-ms()
+    i <- [0..state.deadlines.len()): {
+        due = state.deadlines[i]: {
+            ok -> it
+
+            -> 0
+        }
+        due > 0 -> {
+            left = limits.sub-i64(due, now)
+            left < 0 -> left = 0
+            wait < 0 || left < wait -> wait = left
+        }
+    }
+    n, ready = posix.wait-poll(state.fds, state.events, wait)
+    n < 0 -> return
+    out.status = n
+    out.ready = ready
+}
+
+reactor.close-all = (state reactor) (out reactor) {
+    out = state
+    i <- [0..state.fds.len()): {
+        fd = state.fds[i]: {
+            ok -> it
+
+            -> -1
+        }
+        posix.close-fd(fd)
+    }
+    out.fds = []
+    out.events = []
+    out.deadlines = []
+    out.last-ms = []
+    out.ready = []
+    out.status = 0
+}

@@ -1,0 +1,61 @@
+# nossh/src/ssh/blowfish
+
+main-fn = () {
+    pass = 1
+    zero-key []byte = with-len(8)
+    zero-block []byte = with-len(8)
+    encrypted-opt = blowfish.blowfish-ecb(zero-key, zero-block)
+    encrypted = encrypted-opt: {
+        ok -> it
+
+        -> []
+    }
+    encrypted.to-hex-lower() == '4ef997456198dd78' -> pass = pass
+    encrypted.to-hex-lower() != '4ef997456198dd78' -> pass = 0
+
+    password = 'password'.to-bytes()
+    salt = 'salt'.to-bytes()
+    derived-opt = blowfish.bcrypt-pbkdf(password, salt, 32, 1)
+    derived = derived-opt: {
+        ok -> it
+
+        -> []
+    }
+    derived.to-hex-lower() == '7af41469e52860da49debfaa6a4e12a2cb857b907b2bb20d2902a9ccd424adb1' -> pass = pass
+    derived.to-hex-lower() != '7af41469e52860da49debfaa6a4e12a2cb857b907b2bb20d2902a9ccd424adb1' -> pass = 0
+
+    derived-opt = blowfish.bcrypt-pbkdf(password, salt, 32, 2)
+    derived = derived-opt: {
+        ok -> it
+
+        -> []
+    }
+    derived.to-hex-lower() == '75cff0448bdd6816969dc35ac6c952afda94307658c98ebe22975dfbaa6adebd' -> pass = pass
+    derived.to-hex-lower() != '75cff0448bdd6816969dc35ac6c952afda94307658c98ebe22975dfbaa6adebd' -> pass = 0
+
+    derived-opt = blowfish.bcrypt-pbkdf(password, salt, 48, 1)
+    derived = derived-opt: {
+        ok -> it
+
+        -> []
+    }
+    derived.to-hex-lower() == '7aecf4a3148069a4e52b28a060c4da05492ede72bf0caa4f6a2a4e5f1252a24ccb8a85077baa90b67b3a2bd1b2bb0d1c' -> pass = pass
+    derived.to-hex-lower() != '7aecf4a3148069a4e52b28a060c4da05492ede72bf0caa4f6a2a4e5f1252a24ccb8a85077baa90b67b3a2bd1b2bb0d1c' -> pass = 0
+
+    invalid-opt = blowfish.bcrypt-pbkdf(password, salt, 32, 0)
+    invalid-opt: {
+        ok -> pass = 0
+
+        -> _
+    }
+    invalid-opt = blowfish.bcrypt-pbkdf([], salt, 32, 1)
+    invalid-opt: {
+        ok -> pass = 0
+
+        -> _
+    }
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

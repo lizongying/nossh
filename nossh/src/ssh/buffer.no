@@ -1,0 +1,118 @@
+# nossh/src/ssh/limits
+
+; Bounded byte queue with an explicit read cursor
+byte-buffer {
+    data []byte
+    pos i64
+    limit i64
+}
+
+byte-buffer.init = (capacity i64, max-len i64) (out byte-buffer) {
+    out.data = with-cap(capacity)
+    out.pos = 0
+    out.limit = max-len
+}
+
+byte-buffer.len = () (n i64) {
+    n = limits.sub-i64(.data.len(), .pos)
+}
+
+byte-buffer.push = (chunk []byte) (ok bool) {
+    ok = false
+    limits.add-i64(.len(), chunk.len()) > .limit -> return
+    i <- chunk: {
+        .data.push(i)
+    }
+    ok = true
+}
+
+byte-buffer.remaining = () (out []byte) {
+    out = .data.slice(.pos, .data.len())
+}
+
+byte-buffer.take = (n i64) (out ?[]byte) {
+    out = nil
+    n < 0 -> {
+        out = err('buffer: negative length')
+        return
+    }
+    .len() < n -> {
+        out = err('buffer: truncated')
+        return
+    }
+    data []byte = with-len(n)
+    i <- [0..n): {
+        value = .data[limits.add-i64(.pos, i)]: {
+            ok -> it
+
+            -> 0
+        }
+        data[i] = value
+    }
+    .pos = limits.add-i64(.pos, n)
+    .pos == .data.len() -> .compact()
+    out = data
+}
+
+byte-buffer.compact = () {
+    .pos == 0 -> return
+    remaining = .remaining()
+    fresh []byte = with-cap(.limit)
+    fresh.extend(remaining)
+    .data = fresh
+    .pos = 0
+}
+
+byte-buffer.clear = () {
+    .data.fill(0)
+    .data.clear()
+    .pos = 0
+}
+
+byte-buffer {
+    leave
+}
+
+byte-buffer.leave = () {
+    .clear()
+}
+
+buf-len = (data []byte, pos i64) (n i64) {
+    n = limits.sub-i64(data.len(), pos)
+}
+
+buf-push = (data []byte, pos i64, limit i64, chunk []byte) (out []byte, next i64, ok bool) {
+    out = data
+    next = pos
+    ok = false
+    pos < 0 || pos > data.len() -> return
+    limits.add-i64(buf-len(data, pos), chunk.len()) > limit -> return
+    fresh []byte = with-cap(limits.add-i64(buf-len(data, pos), chunk.len()))
+    fresh.extend(data.slice(pos, data.len()))
+    fresh.extend(chunk)
+    out = fresh
+    next = 0
+    ok = true
+}
+
+buf-take = (data []byte, pos i64, n i64) (out ?[]byte, remaining []byte, next i64) {
+    out = err('buffer: truncated')
+    remaining = data
+    next = pos
+    n < 0 || buf-len(data, pos) < n -> return
+    result []byte = with-len(n)
+    i <- [0..n): {
+        value = data[limits.add-i64(pos, i)]: {
+            ok -> it
+
+            -> 0
+        }
+        result[i] = value
+    }
+    next = limits.add-i64(pos, n)
+    next == data.len() -> {
+        remaining = []
+        next = 0
+    }
+    out = result
+}

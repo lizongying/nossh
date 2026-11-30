@@ -1,0 +1,191 @@
+# nossh/src/ssh/algorithms
+# nossh/src/ssh/kex
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+# nossh/src/ssh/wire
+
+all-zero = (data []byte) (yes bool) {
+    yes = true
+    data.len() == 0 -> return
+    i <- data: {
+        i != 0 -> yes = false
+    }
+}
+
+main-fn = () {
+    pass = 1
+    now = time.now-ms()
+    state = transport.init(-1, true)
+    transport.rekey-needed(state, now) == false -> pass = pass
+    transport.rekey-needed(state, now) -> pass = 0
+
+    key []byte = with-len(16)
+    key.fill(7)
+    iv []byte = with-len(12)
+    iv.fill(9)
+    state = transport.set-out-keys(state, 'aes128-gcm@openssh.com', key, iv, [], [])
+    state = transport.set-in-keys(state, 'aes128-gcm@openssh.com', key, iv, [], [])
+    state.last-kex-ms = now
+    transport.rekey-needed(state, now) == false -> pass = pass
+    transport.rekey-needed(state, now) -> pass = 0
+
+    state.rekey-bytes-out = limits.REKEY-BYTE-LIMIT
+    transport.rekey-needed(state, now) -> pass = pass
+    transport.rekey-needed(state, now) == false -> pass = 0
+    state.rekey-bytes-out = 0
+    state.rekey-bytes-in = limits.REKEY-BYTE-LIMIT
+    transport.rekey-needed(state, now) -> pass = pass
+    transport.rekey-needed(state, now) == false -> pass = 0
+    state.rekey-bytes-in = 0
+
+    state.last-kex-ms = limits.sub-i64(now, limits.add-i64(limits.REKEY-TIME-LIMIT-MS, 1))
+    transport.rekey-needed(state, now) -> pass = pass
+    transport.rekey-needed(state, now) == false -> pass = 0
+    state.last-kex-ms = now
+    state.send-seq = limits.MAX-PACKET-SEQUENCE
+    transport.rekey-needed(state, now) -> pass = pass
+    transport.rekey-needed(state, now) == false -> pass = 0
+    state.send-seq = 0
+    state.recv-seq = limits.MAX-PACKET-SEQUENCE
+    transport.rekey-needed(state, now) -> pass = pass
+    transport.rekey-needed(state, now) == false -> pass = 0
+    state.recv-seq = 0
+
+    state.strict = true
+    state = transport.begin-kex(state, false)
+    state.strict -> pass = pass
+    state.strict == false -> pass = 0
+    state.kex-active -> pass = pass
+    state.kex-active == false -> pass = 0
+    transport.rekey-needed(state, now) == false -> pass = pass
+    transport.rekey-needed(state, now) -> pass = 0
+    print('REKEY-POLICY ' - pass.to-str())
+
+    client-ext-opt = transport.ext-info-payload(false)
+    client-ext []byte = []
+    client-ext-opt: {
+        ok -> client-ext = it
+
+        -> pass = 0
+    }
+    client-count-opt, client-pos = wire.read-u32(client-ext, 1)
+    client-count u32 = 0
+    client-count-opt: {
+        ok -> client-count = it
+
+        -> pass = 0
+    }
+    client-count == 0 && client-pos == client-ext.len() -> pass = pass
+    client-count != 0 || client-pos != client-ext.len() -> pass = 0
+
+    server-ext-opt = transport.ext-info-payload(true)
+    server-ext []byte = []
+    server-ext-opt: {
+        ok -> server-ext = it
+
+        -> pass = 0
+    }
+    server-count-opt, server-pos = wire.read-u32(server-ext, 1)
+    server-count u32 = 0
+    server-count-opt: {
+        ok -> server-count = it
+
+        -> pass = 0
+    }
+    server-count == 1 -> pass = pass
+    server-count != 1 -> pass = 0
+    ext-name-opt, server-pos = wire.read-string(server-ext, server-pos, 64)
+    ext-name = ext-name-opt: {
+        ok -> it
+
+        -> ''
+    }
+    ext-data-opt, server-pos = wire.read-string(server-ext, server-pos, limits.MAX-STRING)
+    ext-data = ext-data-opt: {
+        ok -> it
+
+        -> ''
+    }
+    ext-name == 'server-sig-algs' && ext-data == algorithms.SERVER-SIG-ALGS && server-pos == server-ext.len() -> pass = pass
+    ext-name != 'server-sig-algs' || ext-data != algorithms.SERVER-SIG-ALGS || server-pos != server-ext.len() -> pass = 0
+    print('REKEY-EXT-INFO ' - pass.to-str())
+
+    shared []byte = with-len(32)
+    shared.fill(1)
+    hash []byte = with-len(32)
+    hash.fill(2)
+    session-id []byte = with-len(32)
+    session-id.fill(3)
+    selected transport.negotiated
+    selected.kex = 'curve25519-sha256'
+    selected.host-key = 'ssh-ed25519'
+    selected.cipher-c2s = 'aes128-ctr'
+    selected.cipher-s2c = 'aes256-ctr'
+    selected.mac-c2s = 'hmac-sha2-256-etm@openssh.com'
+    selected.mac-s2c = 'hmac-sha2-512-etm@openssh.com'
+    selected.compression = 'none'
+    material-opt = kex.derive-keys(shared, hash, session-id, selected)
+    material kex.key-material
+    material-opt: {
+        ok -> material = it
+
+        -> pass = 0
+    }
+    material.leave()
+    all-zero(material.iv-c2s) && all-zero(material.iv-s2c) -> pass = pass
+    all-zero(material.iv-c2s) && all-zero(material.iv-s2c) == false -> pass = 0
+    all-zero(material.key-c2s) && all-zero(material.key-s2c) -> pass = pass
+    all-zero(material.key-c2s) && all-zero(material.key-s2c) == false -> pass = 0
+    all-zero(material.mac-c2s) && all-zero(material.mac-s2c) -> pass = pass
+    all-zero(material.mac-c2s) && all-zero(material.mac-s2c) == false -> pass = 0
+    all-zero(material.session-id) -> pass = pass
+    all-zero(material.session-id) == false -> pass = 0
+    print('REKEY-WIPE ' - pass.to-str())
+
+    fd-a, fd-b, pair-ok = posix.socket-pair()
+    pair-ok -> pass = pass
+    ! pair-ok -> pass = 0
+    pair-ok -> {
+        left = transport.init(fd-a.to-i32(), true)
+        right = transport.init(fd-b.to-i32(), false)
+        left = transport.set-out-keys(left, 'aes128-gcm@openssh.com', key, iv, [], [])
+        right = transport.set-in-keys(right, 'aes128-gcm@openssh.com', key, iv, [], [])
+        left.send-seq = 9
+        right.recv-seq = 9
+        left.rekey-bytes-out = 99
+        right.rekey-bytes-in = 99
+        left = transport.send-newkeys(left)
+        left.status == 0 -> pass = pass
+        left.status != 0 -> pass = 0
+        left.send-seq == 10 -> pass = pass
+        left.send-seq != 10 -> pass = 0
+        right = transport.recv-packet(right)
+        right = transport.accept-newkeys(right)
+        right.status == 0 -> pass = pass
+        right.status != 0 -> pass = 0
+        right.recv-seq == 10 -> pass = pass
+        right.recv-seq != 10 -> pass = 0
+
+        new-key []byte = with-len(16)
+        new-key.fill(8)
+        new-iv []byte = with-len(12)
+        new-iv.fill(10)
+        left = transport.set-out-keys(left, 'aes128-gcm@openssh.com', new-key, new-iv, [], [])
+        right = transport.set-in-keys(right, 'aes128-gcm@openssh.com', new-key, new-iv, [], [])
+        left.send-seq == 0 && left.rekey-bytes-out == 0 -> pass = pass
+        left.send-seq != 0 || left.rekey-bytes-out != 0 -> pass = 0
+        right.recv-seq == 0 && right.rekey-bytes-in == 0 -> pass = pass
+        right.recv-seq != 0 || right.rekey-bytes-in != 0 -> pass = 0
+        left.kex-out-ready && right.kex-in-ready -> pass = pass
+        left.kex-out-ready && right.kex-in-ready == false -> pass = 0
+        print('REKEY-NEWKEYS ' - pass.to-str())
+        left.leave()
+        right.leave()
+    }
+    state.leave()
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

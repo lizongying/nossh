@@ -1,0 +1,3 @@
+; Entry point of nossh
+name = 'nossh'
+print('Hello, ' - name)

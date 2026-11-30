@@ -1,0 +1,308 @@
+# nossh/src/ssh/limits
+
+; Portable POSIX socket and lifecycle wrappers. All connection I/O is nonblocking.
+POLL-IN i16 = 1
+POLL-OUT i16 = 4
+POLL-ERR i16 = 8
+POLL-HUP i16 = 16
+POLL-NVAL i16 = 32
+F-GETFL = 3
+F-SETFL = 4
+O-NONBLOCK = 4
+EINTR = 4
+EAGAIN-DARWIN = 35
+EAGAIN-LINUX = 11
+SIGPIPE = 13
+AF-UNIX = 1
+SOCK-STREAM = 1
+
+; C pollfd is exactly 8 bytes on the supported POSIX targets: i32 fd, i16
+; events, i16 revents. Nolang structs currently flatten integer fields to i64,
+; so the FFI record is encoded explicitly instead of using a false layout.
+#{c}
+_poll = (fds *byte, nfds i32, timeout i32) (n i32)
+
+#{c}
+_fcntl = (fd i32, cmd i32, arg i32) (rc i32)
+
+#{c}
+_send = (fd i32, buf *byte, n i64, flags i32) (n i64)
+
+#{c}
+_recv = (fd i32, buf *byte, n i64, flags i32) (n i64)
+
+#{c}
+_read = (fd i32, buf *byte, n i64) (n i64)
+
+#{c}
+_getentropy = (buf *byte, n i64) (rc i32)
+
+#{c}
+_close = (fd i32) (rc i32)
+
+#{c}
+_explicit-bzero = (buf *byte, n i64)
+
+#{c}
+_signal = (signum i32, handler *byte) (previous i64)
+
+#{c}
+_socketpair = (domain i32, type i32, protocol i32, fds *byte) (rc i32)
+
+socket-pair = () (a i64, b i64, ok bool) {
+    a = -1
+    b = -1
+    ok = false
+    raw []byte = with-len(8)
+    rc = _socketpair(AF-UNIX, SOCK-STREAM, 0, raw as *byte)
+    rc != 0 -> return
+    a = raw.load-le-u32(0).to-i64()
+    b = raw.load-le-u32(4).to-i64()
+    ok = true
+}
+
+set-nonblock = (fd i32) (ok bool) {
+    ok = false
+    fd < 0 -> return
+    flags = _fcntl(fd, F-GETFL, 0)
+    flags < 0 -> return
+    rc = _fcntl(fd, F-SETFL, flags | O-NONBLOCK)
+    rc >= 0 -> ok = true
+}
+
+push-byte = (data []byte, value i64) {
+    data.push(value & 255)
+}
+
+push-u32-le = (data []byte, value i64) {
+    push-byte(data, value)
+    push-byte(data, value >> 8)
+    push-byte(data, value >> 16)
+    push-byte(data, value >> 24)
+}
+
+push-u16-le = (data []byte, value i64) {
+    push-byte(data, value)
+    push-byte(data, value >> 8)
+}
+
+poll-one = (fd i32, events i16, timeout-ms i64) (n i64, mask i64) {
+    n = -1
+    mask = 0
+    fd < 0 -> return
+    raw []byte = with-cap(8)
+    push-u32-le(raw, fd.to-i64())
+    push-u16-le(raw, events.to-i64())
+    push-u16-le(raw, 0)
+    rc = _poll(raw as *byte, 1, timeout-ms.to-i32())
+    n = rc.to-i64()
+    n > 0 -> mask = raw.load-le-u16(6).to-i64()
+}
+
+wait-poll = (fds []i32, events []i16, timeout-ms i64) (n i64, ready []i64) {
+    n = -1
+    ready = []
+    count = fds.len()
+    count == 0 || count != events.len() || count > 4096 -> return
+    raw []byte = with-cap(limits.mul-i64(count, 8))
+    i <- [0..count): {
+        fd = fds[i]: {
+            ok -> it
+
+            -> -1
+        }
+        mask = events[i]: {
+            ok -> it
+
+            -> 0
+        }
+        push-u32-le(raw, fd.to-i64())
+        push-u16-le(raw, mask.to-i64())
+        push-u16-le(raw, 0)
+    }
+    rc = _poll(raw as *byte, count.to-i32(), timeout-ms.to-i32())
+    n = rc.to-i64()
+    n <= 0 -> return
+    i <- [0..count): {
+        offset = limits.add-i64(limits.mul-i64(i, 8), 6)
+        raw.load-le-u16(offset).to-i64() != 0 -> ready.push(i)
+    }
+}
+
+wait-fd = (fd i32, events i16, timeout-ms i64) (mask i64) {
+    mask = -1
+    n, revents = poll-one(fd, events, timeout-ms)
+    n > 0 -> mask = revents
+}
+
+send-some = (fd i32, data []byte) (n i64) {
+    n = -1
+    fd < 0 || data.len() == 0 -> return
+    n = _send(fd, data as *byte, data.len(), 0)
+    n >= 0 -> return
+    errno = os.get-errno()
+    errno == EINTR || errno == EAGAIN-DARWIN || errno == EAGAIN-LINUX -> n = -2
+}
+
+recv-some = (fd i32, n i64) (out ?[]byte, status i64) {
+    out = nil
+    status = -1
+    fd < 0 || n <= 0 || n > limits.MAX-READ-BUFFER -> return
+    buffer []byte = with-len(n)
+    got = _recv(fd, buffer as *byte, n, 0)
+    got > 0 -> {
+        data []byte = with-cap(got)
+        data.extend(buffer.slice(0, got))
+        out = data
+        status = got
+        return
+    }
+    got == 0 -> {
+        status = 0
+        return
+    }
+    errno = os.get-errno()
+    errno == EINTR || errno == EAGAIN-DARWIN || errno == EAGAIN-LINUX -> status = -2
+}
+
+read-some = (fd i32, data []byte) (n i64) {
+    n = -1
+    fd < 0 || data.len() == 0 -> return
+    n = _read(fd, data as *byte, data.len())
+}
+
+getentropy-some = (data []byte) (n i64) {
+    n = -1
+    data.len() == 0 -> return
+    rc = _getentropy(data as *byte, data.len())
+    rc == 0 -> n = data.len()
+}
+
+write-all = (fd i32, data []byte, timeout-ms i64) (ok bool) {
+    ok = false
+    fd < 0 -> return
+    pos = 0
+    deadline = limits.add-i64(time.now-ms(), timeout-ms)
+    (pos < data.len()) {
+        n = send-some(fd, data.slice(pos, data.len()))
+        n > 0 -> {
+            pos = limits.add-i64(pos, n)
+            continue
+        }
+        n == 0 -> return
+        remaining = limits.sub-i64(deadline, time.now-ms())
+        remaining <= 0 -> return
+        mask = wait-fd(fd, POLL-OUT, remaining)
+        mask <= 0 -> return
+        mask & (POLL-ERR | POLL-HUP | POLL-NVAL) != 0 -> return
+    }
+    ok = true
+}
+
+read-exact = (fd i32, n i64, timeout-ms i64) (out ?[]byte) {
+    out = err('posix: read timeout')
+    n < 0 || n > limits.MAX-READ-BUFFER -> return
+    result []byte = with-cap(n)
+    deadline = limits.add-i64(time.now-ms(), timeout-ms)
+    (result.len() < n) {
+        remaining = limits.sub-i64(deadline, time.now-ms())
+        remaining <= 0 -> return
+        mask = wait-fd(fd, POLL-IN, remaining)
+        mask <= 0 -> return
+        mask & (POLL-ERR | POLL-HUP | POLL-NVAL) != 0 -> {
+            out = err('posix: connection closed')
+            return
+        }
+        chunk-opt, status = recv-some(fd, limits.sub-i64(n, result.len()))
+        chunk = chunk-opt: {
+            ok -> it
+
+            -> {
+                status == 0 -> out = err('posix: connection closed')
+                return
+            }
+        }
+        chunk.len() == 0 -> return
+        result.extend(chunk)
+    }
+    out = result
+}
+
+read-line = (fd i32, max-len i64, timeout-ms i64) (out ?[]byte) {
+    out = err('posix: identification timeout')
+    max-len < 1 || max-len > 65535 -> return
+    line []byte = with-cap(max-len)
+    deadline = limits.add-i64(time.now-ms(), timeout-ms)
+    !! {
+        remaining = limits.sub-i64(deadline, time.now-ms())
+        remaining <= 0 -> return
+        mask = wait-fd(fd, POLL-IN, remaining)
+        mask <= 0 -> return
+        mask & (POLL-ERR | POLL-HUP | POLL-NVAL) != 0 -> {
+            out = err('posix: connection closed')
+            return
+        }
+        chunk-opt, status = recv-some(fd, 1)
+        chunk = chunk-opt: {
+            ok -> it
+
+            -> {
+                status == 0 -> out = err('posix: connection closed')
+                return
+            }
+        }
+        chunk.len() != 1 -> return
+        value-opt = chunk[0]
+        value byte = 0
+        value-opt: {
+            ok -> value = it
+
+            -> return
+        }
+        value == 10 -> {
+            line.len() > 0 -> {
+                last-opt = line[limits.sub-i64(line.len(), 1)]
+                last byte = 0
+                last-opt: {
+                    ok -> last = it
+
+                    -> return
+                }
+                {
+                    last == 13 -> {
+                        trimmed []byte = with-cap(limits.sub-i64(line.len(), 1))
+                        trimmed.extend(line.slice(0, limits.sub-i64(line.len(), 1)))
+                        line = trimmed
+                    }
+
+                    -> _
+                }
+            }
+            out = line
+            return
+        }
+        line.len() >= max-len -> {
+            out = err('posix: identification too long')
+            return
+        }
+        line.push(value)
+    }
+}
+
+close-fd = (fd i32) (ok bool) {
+    ok = false
+    fd < 0 -> return
+    rc = _close(fd)
+    rc == 0 -> ok = true
+}
+
+wipe-bytes = (data []byte) {
+    data.len() == 0 -> return
+    _explicit-bzero(data as *byte, data.len())
+}
+
+ignore-sigpipe = () {
+    ignore = 1
+    previous = _signal(SIGPIPE, ignore as *byte)
+    _ = previous
+}

@@ -1,0 +1,85 @@
+# nossh/src/ssh/crypto
+# nossh/src/ssh/kex
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+
+arg-value = (index i64) (out str) {
+    out = ''
+    value-opt = os.arg(index)
+    value = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = value
+}
+
+main-fn = () {
+    host = arg-value(1)
+    port-text = arg-value(2)
+    known-path = arg-value(3)
+    mode = arg-value(4)
+    host.len() == 0 || known-path.len() == 0 -> {
+        print('KEX-CLIENT-FAILED arguments')
+        os.exit(1)
+    }
+    port-opt = port-text.to-i64()
+    port = 0
+    port-opt: {
+        ok -> port = it
+
+        -> {
+            print('KEX-CLIENT-FAILED port')
+            os.exit(1)
+        }
+    }
+    raw = fs.read-file(known-path)
+    text-opt = raw.to-str()
+    known-hosts = text-opt: {
+        ok -> it
+
+        -> {
+            print('KEX-CLIENT-FAILED known-hosts')
+            os.exit(1)
+        }
+    }
+    dial-opt = net.dial-to(host, port)
+    connection net.conn
+    dial-opt: {
+        ok -> connection = it
+
+        -> {
+            print('KEX-CLIENT-FAILED dial')
+            os.exit(1)
+        }
+    }
+    fd = connection.fd-of()
+    posix.set-nonblock(fd)
+    state = transport.init(fd, true)
+    state = kex.client-handshake(state, host, port, known-hosts)
+    state.status != 0 -> {
+        print('KEX-CLIENT-FAILED ' - state.last-error)
+        state.leave()
+        os.exit(1)
+    }
+    print('KEX-CLIENT-OK ' - state.remote-version - ' ' - state.cipher-in - ' ' - state.cipher-out)
+    mode == 'rekey' -> {
+        session-id = transport.own-bytes(state.session-id)
+        state = kex.client-rekey(state, host, port, known-hosts)
+        state.status != 0 -> {
+            print('KEX-CLIENT-REKEY-FAILED ' - state.last-error)
+            state.leave()
+            os.exit(1)
+        }
+        crypto.constant-time-eq(session-id, state.session-id) == false -> {
+            print('KEX-CLIENT-REKEY-FAILED session-id')
+            state.leave()
+            os.exit(1)
+        }
+        print('KEX-CLIENT-REKEY-OK ' - state.cipher-in - ' ' - state.cipher-out)
+    }
+    state = transport.send-disconnect(state, 11, 'nossh KEX gate complete')
+    state.leave()
+}
+
+main-fn()

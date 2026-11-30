@@ -1,0 +1,247 @@
+# nossh/src/ssh/crypto
+# nossh/src/ssh/kex
+# nossh/src/ssh/keys
+# nossh/src/ssh/limits
+# nossh/src/ssh/transport
+
+hex-bytes = (text str) (out []byte) {
+    out = text.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+}
+
+check-kdf-vector = (shared-text str, iv-c-text str, iv-s-text str, key-c-text str, key-s-text str) (yes bool) {
+    yes = false
+    shared = hex-bytes(shared-text)
+    hash = hex-bytes('2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40')
+    session-id = hex-bytes('4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60')
+    selected transport.negotiated
+    selected.kex = 'curve25519-sha256'
+    selected.host-key = 'ssh-ed25519'
+    selected.cipher-c2s = 'aes128-gcm@openssh.com'
+    selected.cipher-s2c = 'aes256-gcm@openssh.com'
+    selected.mac-c2s = 'hmac-sha2-256-etm@openssh.com'
+    selected.mac-s2c = 'hmac-sha2-512-etm@openssh.com'
+    selected.compression = 'none'
+    material-opt = kex.derive-keys(shared, hash, session-id, selected)
+    material kex.key-material
+    material-opt: {
+        ok -> material = it
+
+        -> return
+    }
+    yes = crypto.constant-time-eq(material.iv-c2s, hex-bytes(iv-c-text))
+    yes = yes && crypto.constant-time-eq(material.iv-s2c, hex-bytes(iv-s-text))
+    yes = yes && crypto.constant-time-eq(material.key-c2s, hex-bytes(key-c-text))
+    yes = yes && crypto.constant-time-eq(material.key-s2c, hex-bytes(key-s-text))
+}
+
+main-fn = () {
+    pass = 1
+    host-opt = keys.generate-ed25519()
+    host keys.private-key
+    host-opt: {
+        ok -> host = it
+
+        -> pass = 0
+    }
+    client-opt = kex.generate-ephemeral()
+    client-key kex.ephemeral
+    client-opt: {
+        ok -> client-key = it
+
+        -> pass = 0
+    }
+    server-opt = kex.generate-ephemeral()
+    server-key kex.ephemeral
+    server-opt: {
+        ok -> server-key = it
+
+        -> pass = 0
+    }
+    pass == 0 -> {
+        print('SOME TESTS FAILED')
+        return
+    }
+
+    offer-opt = kex.client-offer(client-key)
+    offer []byte = []
+    offer-opt: {
+        ok -> offer = it
+
+        -> pass = 0
+    }
+    offer.len() == 37 -> pass = pass
+    offer.len() != 37 -> pass = 0
+    parsed-opt = kex.parse-client-offer(offer)
+    parsed []byte = []
+    parsed-opt: {
+        ok -> parsed = it
+
+        -> pass = 0
+    }
+    crypto.constant-time-eq(parsed, client-key.public) -> pass = pass
+    crypto.constant-time-eq(parsed, client-key.public) == false -> pass = 0
+
+    zero-offer []byte = with-len(37)
+    zero-offer.fill(0)
+    zero-offer[0]: {
+        ok -> it = 30
+
+        -> _
+    }
+    rejected = kex.parse-client-offer(zero-offer)
+    rejected: {
+        ok -> pass = 0
+
+        -> _
+    }
+
+    client-key.private.len() == 32 && client-key.public.len() == 32 -> pass = pass
+    client-key.private.len() != 32 || client-key.public.len() != 32 -> pass = 0
+    server-key.private.len() == 32 && server-key.public.len() == 32 -> pass = pass
+    server-key.private.len() != 32 || server-key.public.len() != 32 -> pass = 0
+    crypto.constant-time-eq(client-key.private, server-key.private) == false -> pass = pass
+    crypto.constant-time-eq(client-key.private, server-key.private) -> pass = 0
+    crypto.constant-time-eq(client-key.public, server-key.public) == false -> pass = pass
+    crypto.constant-time-eq(client-key.public, server-key.public) -> pass = 0
+
+    selected transport.negotiated
+    selected.kex = 'curve25519-sha256'
+    selected.host-key = 'ssh-ed25519'
+    selected.cipher-c2s = 'aes128-gcm@openssh.com'
+    selected.cipher-s2c = 'aes256-gcm@openssh.com'
+    selected.mac-c2s = 'hmac-sha2-256'
+    selected.mac-s2c = 'hmac-sha2-512'
+    selected.compression = 'none'
+    selected.strict = true
+    selected.ext-info-c = true
+    selected.ext-info-s = true
+
+    client-init = 'SSH-2.0-nossh_client'.to-bytes()
+    server-init = 'SSH-2.0-nossh_server'.to-bytes()
+    reply-opt, shared, hash = kex.server-reply(host, client-key.public, server-key, 'SSH-2.0-nossh_client', 'SSH-2.0-nossh_server', client-init, server-init, selected)
+    reply []byte = []
+    reply-opt: {
+        ok -> reply = it
+
+        -> pass = 0
+    }
+    shared.len() == 32 -> pass = pass
+    shared.len() != 32 -> pass = 0
+    hash.len() == 32 -> pass = pass
+    hash.len() != 32 -> pass = 0
+    accepted-opt = kex.client-accept(reply, client-key, 'SSH-2.0-nossh_client', 'SSH-2.0-nossh_server', client-init, server-init, selected)
+    accepted kex.client-result
+    accepted-opt: {
+        ok -> accepted = it
+
+        -> pass = 0
+    }
+    pass == 0 -> {
+        print('SOME TESTS FAILED')
+        return
+    }
+    crypto.constant-time-eq(shared, accepted.shared) -> pass = pass
+    crypto.constant-time-eq(shared, accepted.shared) == false -> pass = 0
+    crypto.constant-time-eq(hash, accepted.exchange-hash) -> pass = pass
+    crypto.constant-time-eq(hash, accepted.exchange-hash) == false -> pass = 0
+    crypto.constant-time-eq(accepted.host-key.blob, host.public-blob) -> pass = pass
+    crypto.constant-time-eq(accepted.host-key.blob, host.public-blob) == false -> pass = 0
+
+    check-kdf-vector('0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20', '9d8f695a3280fbd6a5394c10', '0537ab3e031ae8e47ef91382', '1a84c7dfad7019cb5723faccc6b5103f', 'ff8bdbbf83eedb589ca6aeb07dc09127662ba2258ad931622850f8daefbd6c38') -> pass = pass
+    check-kdf-vector('0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20', '9d8f695a3280fbd6a5394c10', '0537ab3e031ae8e47ef91382', '1a84c7dfad7019cb5723faccc6b5103f', 'ff8bdbbf83eedb589ca6aeb07dc09127662ba2258ad931622850f8daefbd6c38') == false -> pass = 0
+    check-kdf-vector('800102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f', 'ea78da51028c044329f123ca', '70540982d358246b88b4705f', 'de797cfd50ae41e54ed74c98b9356e77', 'b6e7520dda7b404d3a06340aeeda57aeb3e37abad639f6c1e1dccd5cb975df20') -> pass = pass
+    check-kdf-vector('800102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f', 'ea78da51028c044329f123ca', '70540982d358246b88b4705f', 'de797cfd50ae41e54ed74c98b9356e77', 'b6e7520dda7b404d3a06340aeeda57aeb3e37abad639f6c1e1dccd5cb975df20') == false -> pass = 0
+    check-kdf-vector('00000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e', 'd3e067c2a427a585e17571c9', '66a45e5a2d919fdad8bc868f', '8cecd4ef2b011fe3b5b17b17562bb2ef', '806cb947c570d89ec506cae923da3d223677ff3a39bbede3f6ddaf46b7e9695d') -> pass = pass
+    check-kdf-vector('00000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e', 'd3e067c2a427a585e17571c9', '66a45e5a2d919fdad8bc868f', '8cecd4ef2b011fe3b5b17b17562bb2ef', '806cb947c570d89ec506cae923da3d223677ff3a39bbede3f6ddaf46b7e9695d') == false -> pass = 0
+
+    tampered []byte = with-cap(reply.len())
+    tampered.extend(reply)
+    last-opt = tampered[limits.sub-i64(tampered.len(), 1)]
+    last byte = 0
+    last-opt: {
+        ok -> last = it
+
+        -> pass = 0
+    }
+    tampered[limits.sub-i64(tampered.len(), 1)]: {
+        ok -> it = last ^ 1
+
+        -> _
+    }
+    bad-signature = kex.client-accept(tampered, client-key, 'SSH-2.0-nossh_client', 'SSH-2.0-nossh_server', client-init, server-init, selected)
+    bad-signature: {
+        ok -> pass = 0
+
+        -> _
+    }
+
+    material-opt = kex.derive-keys(shared, hash, hash, selected)
+    material kex.key-material
+    material-opt: {
+        ok -> material = it
+
+        -> pass = 0
+    }
+    pass == 0 -> {
+        print('SOME TESTS FAILED')
+        return
+    }
+    material.iv-c2s.len() == 12 -> pass = pass
+    material.iv-c2s.len() != 12 -> pass = 0
+    material.iv-s2c.len() == 12 -> pass = pass
+    material.iv-s2c.len() != 12 -> pass = 0
+    material.key-c2s.len() == 16 -> pass = pass
+    material.key-c2s.len() != 16 -> pass = 0
+    material.key-s2c.len() == 32 -> pass = pass
+    material.key-s2c.len() != 32 -> pass = 0
+    material.mac-c2s.len() == 0 -> pass = pass
+    material.mac-c2s.len() != 0 -> pass = 0
+    material.mac-s2c.len() == 0 -> pass = pass
+    material.mac-s2c.len() != 0 -> pass = 0
+    crypto.constant-time-eq(material.session-id, hash) -> pass = pass
+    crypto.constant-time-eq(material.session-id, hash) == false -> pass = 0
+
+    ctr-selected = selected
+    ctr-selected.cipher-c2s = 'aes128-ctr'
+    ctr-selected.cipher-s2c = 'aes256-ctr'
+    ctr-material-opt = kex.derive-keys(shared, hash, hash, ctr-selected)
+    ctr-material kex.key-material
+    ctr-material-opt: {
+        ok -> ctr-material = it
+
+        -> pass = 0
+    }
+    ctr-material.iv-c2s.len() == 16 -> pass = pass
+    ctr-material.iv-c2s.len() != 16 -> pass = 0
+    ctr-material.iv-s2c.len() == 16 -> pass = pass
+    ctr-material.iv-s2c.len() != 16 -> pass = 0
+    ctr-material.mac-c2s.len() == 32 -> pass = pass
+    ctr-material.mac-c2s.len() != 32 -> pass = 0
+    ctr-material.mac-s2c.len() == 64 -> pass = pass
+    ctr-material.mac-s2c.len() != 64 -> pass = 0
+
+    client-state = transport.init(-1, true)
+    server-state = transport.init(-1, false)
+    client-state = kex.install-client-out(client-state, selected, material)
+    client-state = kex.install-client-in(client-state, selected, material)
+    server-state = kex.install-server-out(server-state, selected, material)
+    server-state = kex.install-server-in(server-state, selected, material)
+    client-state.status == 0 && server-state.status == 0 -> pass = pass
+    client-state.status != 0 || server-state.status != 0 -> pass = 0
+    crypto.constant-time-eq(client-state.key-out, server-state.key-in) -> pass = pass
+    crypto.constant-time-eq(client-state.key-out, server-state.key-in) == false -> pass = 0
+    crypto.constant-time-eq(client-state.key-in, server-state.key-out) -> pass = pass
+    crypto.constant-time-eq(client-state.key-in, server-state.key-out) == false -> pass = 0
+
+    client-key.leave()
+    server-key.leave()
+    host.leave()
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

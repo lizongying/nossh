@@ -1,0 +1,72 @@
+# nossh/src/ssh/keys
+
+fixture-key-works = (path str, algorithm str, comment str, message []byte) (yes bool) {
+    yes = false
+    raw = fs.read-file(path)
+    text-opt = raw.to-str()
+    text = text-opt: {
+        ok -> it
+
+        -> return
+    }
+    loaded-opt = keys.parse-private-key(text, '')
+    loaded keys.private-key
+    loaded-opt: {
+        ok -> loaded = it
+
+        -> return
+    }
+    loaded.algorithm != algorithm -> return
+    loaded.comment != comment -> return
+    public-opt = keys.decode-public(loaded.public-blob)
+    public keys.public-key
+    public-opt: {
+        ok -> public = it
+
+        -> return
+    }
+    signature-opt = keys.sign-message(loaded, message)
+    signature = signature-opt: {
+        ok -> it
+
+        -> return
+    }
+    keys.verify-signature(public, message, signature) == false -> return
+    pem-opt = keys.openssh-private-pem(loaded)
+    pem = pem-opt: {
+        ok -> it
+
+        -> return
+    }
+    roundtrip-opt = keys.parse-private-key(pem, '')
+    roundtrip keys.private-key
+    roundtrip-opt: {
+        ok -> roundtrip = it
+
+        -> return
+    }
+    roundtrip.algorithm != algorithm -> return
+    roundtrip.comment != comment -> return
+    crypto.constant-time-eq(roundtrip.public-blob, loaded.public-blob) == false -> return
+    roundtrip-signature-opt = keys.sign-message(roundtrip, message)
+    roundtrip-signature = roundtrip-signature-opt: {
+        ok -> it
+
+        -> return
+    }
+    keys.verify-signature(public, message, roundtrip-signature) == false -> return
+    yes = true
+}
+
+main-fn = () {
+    pass = 1
+    message = 'OpenSSH private key interoperability'.to-bytes()
+    fixture-key-works('nossh/tests/fixtures/openssh-rsa-2048', 'ssh-rsa', 'rsa-fixture', message) -> pass = pass
+    fixture-key-works('nossh/tests/fixtures/openssh-rsa-2048', 'ssh-rsa', 'rsa-fixture', message) == false -> pass = 0
+    fixture-key-works('nossh/tests/fixtures/openssh-ecdsa-p256', 'ecdsa-sha2-nistp256', 'ecdsa-fixture', message) -> pass = pass
+    fixture-key-works('nossh/tests/fixtures/openssh-ecdsa-p256', 'ecdsa-sha2-nistp256', 'ecdsa-fixture', message) == false -> pass = 0
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

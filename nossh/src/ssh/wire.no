@@ -1,0 +1,374 @@
+# nossh/src/ssh/limits
+
+; Strict SSH binary packet codec
+reader {
+    data []byte
+    pos i64
+}
+
+reader.init = (data []byte) (out reader) {
+    out.data = data
+    out.pos = 0
+}
+
+reader.remaining = () (n i64) {
+    n = limits.sub-i64(.data.len(), .pos)
+}
+
+reader.done = () (yes bool) {
+    yes = .remaining() == 0
+}
+
+reader.u8 = () (out ?byte) {
+    out = err('wire: truncated byte')
+    .remaining() < 1 -> return
+    value = .data[.pos]: {
+        ok -> {
+            out = it
+            .pos = limits.add-i64(.pos, 1)
+        }
+
+        -> _
+    }
+}
+
+reader.u32 = () (out ?u32) {
+    out = err('wire: truncated uint32')
+    .remaining() < 4 -> return
+    b0 = .data[.pos]: {
+        ok -> it
+
+        -> 0
+    }
+    b1 = .data[limits.add-i64(.pos, 1)]: {
+        ok -> it
+
+        -> 0
+    }
+    b2 = .data[limits.add-i64(.pos, 2)]: {
+        ok -> it
+
+        -> 0
+    }
+    b3 = .data[limits.add-i64(.pos, 3)]: {
+        ok -> it
+
+        -> 0
+    }
+    out = (b0.to-i64() << 24) | (b1.to-i64() << 16) | (b2.to-i64() << 8) | b3.to-i64()
+    .pos = limits.add-i64(.pos, 4)
+}
+
+reader.u64 = () (out ?u64) {
+    out = err('wire: truncated uint64')
+    .remaining() < 8 -> return
+    value u64 = 0
+    i <- [0..8): {
+        part = .data[limits.add-i64(.pos, i)]: {
+            ok -> it
+
+            -> 0
+        }
+        value = (value << 8) | part.to-i64()
+    }
+    out = value
+    .pos = limits.add-i64(.pos, 8)
+}
+
+reader.bytes = (max-len i64) (out ?[]byte) {
+    out = err('wire: invalid string')
+    size ?= .u32()
+    size > max-len -> {
+        out = err('wire: string too large')
+        return
+    }
+    .remaining() < size -> {
+        out = err('wire: truncated string')
+        return
+    }
+    data []byte = with-len(size)
+    i <- [0..size): {
+        value = .data[limits.add-i64(.pos, i)]: {
+            ok -> it
+
+            -> 0
+        }
+        data[i]: {
+            ok -> it = value
+
+            -> _
+        }
+    }
+    .pos = limits.add-i64(.pos, size)
+    out = data
+}
+
+reader.string = (max-len i64) (out ?str) {
+    out = err('wire: invalid string')
+    raw ?= .bytes(max-len)
+    converted = raw.to-str()
+    text = ''
+    converted: {
+        ok -> text = it
+
+        -> _
+    }
+    out = text
+}
+
+reader.name-list = () (out ?[]str) {
+    out = err('wire: invalid name-list')
+    raw ?= .bytes(MAX-NAME-LIST)
+    raw.len() == 0 -> {
+        out = []
+        return
+    }
+    converted = raw.to-str()
+    text = ''
+    converted: {
+        ok -> text = it
+
+        -> return
+    }
+    text.starts-with(',') || text.ends-with(',') || text.contains(',,') -> return
+    out = text.split(',')
+    out.len() > 1024 -> out = err('wire: too many names')
+}
+
+reader.mpint = () (out ?[]byte) {
+    out = err('wire: invalid mpint')
+    raw ?= .bytes(MAX-MPINT)
+    raw.len() == 0 -> {
+        out = err('wire: empty mpint')
+        return
+    }
+    first-opt = raw[0]
+    first byte = 0
+    first-opt: {
+        ok -> first = it
+
+        -> return
+    }
+    first & 128 != 0 -> return
+    first == 0 -> {
+        raw.len() == 1 -> {
+            zero []byte = with-len(1)
+            zero.fill(0)
+            out = zero
+            return
+        }
+        second-opt = raw[1]
+        second byte = 0
+        second-opt: {
+            ok -> second = it
+
+            -> return
+        }
+        second & 128 == 0 -> return
+        value []byte = with-cap(limits.sub-i64(raw.len(), 1))
+        i <- [1..raw.len()): {
+            part = raw[i]: {
+                ok -> value.push(it)
+
+                -> return
+            }
+        }
+        out = value
+        return
+    }
+    out = raw
+}
+
+writer {
+    data []byte
+}
+
+writer.init = (capacity i64) (out writer) {
+    out.data = with-cap(capacity)
+}
+
+writer.u8 = (value byte) {
+    .data.push(value)
+}
+
+writer.u32 = (value u32) {
+    .data.push((value >> 24) & 255)
+    .data.push((value >> 16) & 255)
+    .data.push((value >> 8) & 255)
+    .data.push(value & 255)
+}
+
+writer.u64 = (value u64) {
+    shift = 56
+    (shift >= 0) {
+        .data.push((value >> shift) & 255)
+        shift = limits.sub-i64(shift, 8)
+    }
+}
+
+writer.bytes = (value []byte) {
+    value.len() > 4294967295 -> return
+    length u32 = value.len() & 4294967295
+    .u32(length)
+    i <- value: {
+        .data.push(i)
+    }
+}
+
+writer.string = (value str) {
+    raw = value.to-bytes()
+    .bytes(raw)
+}
+
+mpint-start = (value []byte) (start i64) {
+    start = 0
+    value.len() == 0 -> return
+    (start < value.len()) {
+        part = value[start]: {
+            ok -> it
+
+            -> return
+        }
+        part != 0 -> return
+        start = limits.add-i64(start, 1)
+    }
+    start = limits.sub-i64(value.len(), 1)
+}
+
+writer.mpint = (value []byte) {
+    value.len() == 0 -> {
+        .u32(0)
+        return
+    }
+    start = mpint-start(value)
+    first = value[start]: {
+        ok -> it
+
+        -> return
+    }
+    prefix = first & 128 != 0
+    length = limits.sub-i64(value.len(), start)
+    prefix -> length = limits.add-i64(length, 1)
+    .u32(length & 4294967295)
+    prefix -> .u8(0)
+    i <- [start..value.len()): {
+        part = value[i]: {
+            ok -> .data.push(it)
+
+            -> return
+        }
+    }
+}
+
+writer.name-list = (names []str) {
+    joined = names.join(',')
+    .string(joined)
+}
+
+writer.bytes-out = () (out []byte) {
+    out = .data
+}
+
+; Flat cross-module API: local imports do not reliably export ordinary methods
+read-string = (data []byte, pos i64, max-len i64) (out ?str, next i64) {
+    r = reader{
+        data: data
+        pos: pos
+    }
+    out = r.string(max-len)
+    next = r.pos
+}
+
+read-u32 = (data []byte, pos i64) (out ?u32, next i64) {
+    r = reader{
+        data: data
+        pos: pos
+    }
+    out = r.u32()
+    next = r.pos
+}
+
+read-u64 = (data []byte, pos i64) (out ?u64, next i64) {
+    r = reader{
+        data: data
+        pos: pos
+    }
+    out = r.u64()
+    next = r.pos
+}
+
+read-bytes = (data []byte, pos i64, max-len i64) (out ?[]byte, next i64) {
+    r = reader{
+        data: data
+        pos: pos
+    }
+    out = r.bytes(max-len)
+    next = r.pos
+}
+
+read-mpint = (data []byte, pos i64) (out ?[]byte, next i64) {
+    r = reader{
+        data: data
+        pos: pos
+    }
+    out = r.mpint()
+    next = r.pos
+}
+
+write-string = (data []byte, value str) (out []byte) {
+    raw = value.to-bytes()
+    out = write-bytes(data, raw)
+}
+
+write-u32 = (data []byte, value u32) (out []byte) {
+    out = data
+    out.push((value >> 24) & 255)
+    out.push((value >> 16) & 255)
+    out.push((value >> 8) & 255)
+    out.push(value & 255)
+}
+
+write-u64 = (data []byte, value u64) (out []byte) {
+    out = data
+    shift = 56
+    (shift >= 0) {
+        out.push((value >> shift) & 255)
+        shift = limits.sub-i64(shift, 8)
+    }
+}
+
+write-bytes = (data []byte, value []byte) (out []byte) {
+    out = data
+    value.len() > 4294967295 -> return
+    length u32 = value.len() & 4294967295
+    out = write-u32(out, length)
+    i <- value: {
+        out.push(i)
+    }
+}
+
+write-mpint = (data []byte, value []byte) (out []byte) {
+    out = data
+    value.len() == 0 -> {
+        out = write-u32(out, 0)
+        return
+    }
+    start = mpint-start(value)
+    first = value[start]: {
+        ok -> it
+
+        -> return
+    }
+    prefix = first & 128 != 0
+    length = limits.sub-i64(value.len(), start)
+    prefix -> length = limits.add-i64(length, 1)
+    out = write-u32(out, length & 4294967295)
+    prefix -> out.push(0)
+    i <- [start..value.len()): {
+        part = value[i]: {
+            ok -> out.push(it)
+
+            -> return
+        }
+    }
+}

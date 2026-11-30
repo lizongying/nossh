@@ -1,0 +1,339 @@
+# nossh/src/ssh/keys
+# nossh/src/ssh/limits
+# nossh/src/ssh/wire
+
+encrypted-key-envelope = (cipher str, kdf str, options []byte, rounds u32, public []byte, encrypted []byte) (out []byte) {
+    result []byte = with-cap(512)
+    result.extend('openssh-key-v1'.to-bytes())
+    result.push(0)
+    result = wire.write-string(result, cipher)
+    result = wire.write-string(result, kdf)
+    result = wire.write-bytes(result, options)
+    result = wire.write-u32(result, rounds)
+    result = wire.write-u32(result, 1)
+    result = wire.write-bytes(result, public)
+    result = wire.write-bytes(result, encrypted)
+    out = result
+}
+
+encrypted-parse-fails = (data []byte, password str) (yes bool) {
+    yes = true
+    parsed = keys.parse-openssh-private(data, password)
+    parsed: {
+        ok -> yes = false
+
+        -> _
+    }
+}
+
+read-fixture-bytes = (data []byte, pos i64) (out []byte, next i64) {
+    out = []
+    next = pos
+    size-opt, start = wire.read-u32(data, pos)
+    size = size-opt: {
+        ok -> it.to-i64()
+
+        -> 0
+    }
+    size > 1048576 -> return
+    end = limits.add-i64(start, size)
+    end > data.len() -> return
+    out = data.slice(start, end)
+    next = end
+}
+
+main-fn = () {
+    pass = 1
+    seed = '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    seed-array = seed.slice(0, 32)
+    public-array = ed25519.ed25519-publickey(seed-array)
+    public = public-array.to-vec()
+    public.to-hex-lower() == 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a' -> pass = pass
+    public.to-hex-lower() != 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a' -> pass = 0
+
+    blob-opt = keys.encode-ed25519-public(public)
+    blob = blob-opt: {
+        ok -> it
+
+        -> []
+    }
+    decoded-opt = keys.decode-public(blob)
+    decoded keys.public-key
+    decoded-opt: {
+        ok -> decoded = it
+
+        -> pass = 0
+    }
+    pass == 0 -> {
+        print('SOME TESTS FAILED')
+        return
+    }
+    decoded.algorithm == 'ssh-ed25519' -> pass = pass
+    decoded.algorithm != 'ssh-ed25519' -> pass = 0
+    keys.fingerprint(decoded).starts-with('SHA256:') -> pass = pass
+    keys.fingerprint(decoded).starts-with('SHA256:') == false -> pass = 0
+
+    message = 'ssh key test'.to-bytes()
+    signature-opt = keys.sign-ed25519(seed, message)
+    signature = signature-opt: {
+        ok -> it
+
+        -> []
+    }
+    keys.verify-signature(decoded, message, signature) -> pass = pass
+    keys.verify-signature(decoded, message, signature) == false -> pass = 0
+    tampered []byte = with-len(message.len())
+    i <- [0..message.len()): {
+        value-opt = message[i]
+        value = value-opt: {
+            ok -> it
+
+            -> 0
+        }
+        i == 0 -> value = value ^ 1
+        tampered[i]: {
+            ok -> it = value
+
+            -> _
+        }
+    }
+    keys.verify-signature(decoded, tampered, signature) == false -> pass = pass
+    keys.verify-signature(decoded, tampered, signature) == true -> pass = 0
+    line = keys.authorized-key-line(decoded, 'test-key')
+    parsed-opt = keys.parse-authorized-key(line)
+    parsed keys.public-key
+    parsed-opt: {
+        ok -> parsed = it
+
+        -> pass = 0
+    }
+    pass == 0 -> {
+        print('SOME TESTS FAILED')
+        return
+    }
+    parsed.blob.to-hex-lower() == blob.to-hex-lower() -> pass = pass
+    parsed.blob.to-hex-lower() != blob.to-hex-lower() -> pass = 0
+
+    known = 'example.test ' - line
+    keys.verify-known-host(decoded, known, 'example.test', 22) == 1 -> pass = pass
+    keys.verify-known-host(decoded, known, 'example.test', 22) != 1 -> pass = 0
+    keys.verify-known-host(decoded, known, 'other.test', 22) == 0 -> pass = pass
+    keys.verify-known-host(decoded, known, 'other.test', 22) != 0 -> pass = 0
+    keys.host-name('example.test', 2222) == '[example.test]:2222' -> pass = pass
+    keys.host-name('example.test', 2222) != '[example.test]:2222' -> pass = 0
+    keys.plain-host-matches('*.example.test', 'host.example.test') -> pass = pass
+    keys.plain-host-matches('*.example.test', 'host.example.test') == false -> pass = 0
+
+    salt = 'test-salt'.to-bytes()
+    digest [20]byte = hmac.hmac-sha1(salt, 'host.example.test'.to-bytes())
+    hashed = '|1|' - base64.encode-std(salt) - '|' - base64.encode-std(digest.to-vec()) - ' ' - line
+    keys.verify-known-host(decoded, hashed, 'host.example.test', 22) == 1 -> pass = pass
+    keys.verify-known-host(decoded, hashed, 'host.example.test', 22) != 1 -> pass = 0
+
+    ec-private []byte = with-len(32)
+    ec-private.fill(0)
+    ec-private[31]: {
+        ok -> it = 1
+
+        -> _
+    }
+    ec-signature-opt = keys.ecdsa-sign(ec-private, message)
+    ec-signature = ec-signature-opt: {
+        ok -> it
+
+        -> []
+    }
+    ec-private-array = ec-private.slice(0, 32)
+    ec-public-array = ecdsa.ecdsa-publickey(ec-private-array)
+    ec-blob-opt = keys.encode-ecdsa-public(ec-public-array.to-vec())
+    ec-blob = ec-blob-opt: {
+        ok -> it
+
+        -> []
+    }
+    ec-decoded-opt = keys.decode-public(ec-blob)
+    ec-decoded keys.public-key
+    ec-decoded-opt: {
+        ok -> ec-decoded = it
+
+        -> pass = 0
+    }
+    pass == 0 -> {
+        print('SOME TESTS FAILED')
+        return
+    }
+    ec-signature.len() > 70 -> pass = pass
+    ec-signature.len() <= 70 -> pass = 0
+    keys.verify-signature(ec-decoded, message, ec-signature) -> pass = pass
+    keys.verify-signature(ec-decoded, message, ec-signature) == false -> pass = 0
+    ec-expected = '0000001365636473612d736861322d6e6973747032353600000046304402201148c6410b2f3bd93471bff7f848e28549d06d639274909c0c42d5249199643c02200abca68eba15540b25108a9ef321caed63c2632c8ad0a5d4f11d38dd45d33c6e'
+    ec-signature.to-hex-lower() == ec-expected -> pass = pass
+    ec-signature.to-hex-lower() != ec-expected -> pass = 0
+    ec-again-opt = keys.ecdsa-sign(ec-private, message)
+    ec-again = ec-again-opt: {
+        ok -> it
+
+        -> []
+    }
+    ec-again.to-hex-lower() == ec-expected -> pass = pass
+    ec-again.to-hex-lower() != ec-expected -> pass = 0
+
+    generated-opt = keys.generate-ed25519()
+    generated keys.private-key
+    generated-opt: {
+        ok -> generated = it
+
+        -> pass = 0
+    }
+    pass == 0 -> {
+        print('SOME TESTS FAILED')
+        return
+    }
+    generated-signature-opt = keys.sign-message(generated, message)
+    generated-signature = generated-signature-opt: {
+        ok -> it
+
+        -> []
+    }
+    generated-public-opt = keys.decode-public(generated.public-blob)
+    generated-public keys.public-key
+    generated-public-opt: {
+        ok -> generated-public = it
+
+        -> pass = 0
+    }
+    keys.verify-signature(generated-public, message, generated-signature) == false -> pass = 0
+    private-pem-opt = keys.openssh-private-pem(generated)
+    private-pem = private-pem-opt: {
+        ok -> it
+
+        -> ''
+    }
+    private-pem.starts-with('-----BEGIN OPENSSH PRIVATE KEY-----') -> pass = pass
+    private-pem.starts-with('-----BEGIN OPENSSH PRIVATE KEY-----') == false -> pass = 0
+    loaded-opt = keys.parse-private-key(private-pem, '')
+    loaded keys.private-key
+    loaded-opt: {
+        ok -> loaded = it
+
+        -> pass = 0
+    }
+    pass == 0 -> {
+        print('SOME TESTS FAILED')
+        return
+    }
+    loaded.algorithm == 'ssh-ed25519' -> pass = pass
+    loaded.algorithm != 'ssh-ed25519' -> pass = 0
+    crypto.constant-time-eq(loaded.public-blob, generated.public-blob) -> pass = pass
+    crypto.constant-time-eq(loaded.public-blob, generated.public-blob) == false -> pass = 0
+    loaded-signature-opt = keys.sign-message(loaded, message)
+    loaded-signature = loaded-signature-opt: {
+        ok -> it
+
+        -> []
+    }
+    keys.verify-signature(generated-public, message, loaded-signature) -> pass = pass
+    keys.verify-signature(generated-public, message, loaded-signature) == false -> pass = 0
+
+    encrypted-body = 'b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAz3Yyziv' - 'KYrTpuE8R0A3PsAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAID7kWn3UbPndotAB' - 'BfOQ5qy/mRJ/5aKxM7YIs0FAI1kEAAAAoPKs4S2uZj69OZeFPMsQ/qgS2XPyrS80BuCGH3' - 'xJ1ktd8/h7/T0x2XLV0N+S90bXC1jq+46Spsfk435Ng1BxlcvZ4IZgmha3ZMF21Tncx3H/' - 'Lsbqp3e075Ol7mUFd0lLHKQJz3P5j77873cEdWbdx2XapK2zajn2H1uJkQYNbPF0inihxA' - 'DOJw3c8MeD2Z2F11is0msyPPAehIrVHzw9a6E='
+    encrypted-raw-opt = base64.decode(encrypted-body, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/')
+    encrypted-raw = encrypted-raw-opt: {
+        ok -> it
+
+        -> []
+    }
+    encrypted-raw.len() > 0 -> {
+        encrypted-pem = '-----BEGIN OPENSSH PRIVATE KEY-----\n' - encrypted-body - '\n-----END OPENSSH PRIVATE KEY-----\n'
+        encrypted-loaded-opt = keys.parse-private-key(encrypted-pem, 'test-password')
+        encrypted-loaded keys.private-key
+        encrypted-loaded-opt: {
+            ok -> encrypted-loaded = it
+
+            -> pass = 0
+        }
+        encrypted-loaded.algorithm == 'ssh-ed25519' -> pass = pass
+        encrypted-loaded.algorithm != 'ssh-ed25519' -> pass = 0
+        encrypted-public-opt = keys.decode-public(encrypted-loaded.public-blob)
+        encrypted-public keys.public-key
+        encrypted-public-opt: {
+            ok -> encrypted-public = it
+
+            -> pass = 0
+        }
+        encrypted-signature-opt = keys.sign-message(encrypted-loaded, message)
+        encrypted-signature = encrypted-signature-opt: {
+            ok -> it
+
+            -> []
+        }
+        keys.verify-signature(encrypted-public, message, encrypted-signature) -> pass = pass
+        keys.verify-signature(encrypted-public, message, encrypted-signature) == false -> pass = 0
+        encrypted-parse-fails(encrypted-raw, 'wrong-password') -> pass = pass
+        encrypted-parse-fails(encrypted-raw, 'wrong-password') == false -> pass = 0
+        encrypted-parse-fails(encrypted-raw, '') -> pass = pass
+        encrypted-parse-fails(encrypted-raw, '') == false -> pass = 0
+
+        pos = 15
+        cipher-opt, pos = wire.read-string(encrypted-raw, pos, 32)
+        cipher = cipher-opt: {
+            ok -> it
+
+            -> ''
+        }
+        kdf-opt, pos = wire.read-string(encrypted-raw, pos, 32)
+        kdf = kdf-opt: {
+            ok -> it
+
+            -> ''
+        }
+        options, pos = read-fixture-bytes(encrypted-raw, pos)
+        rounds-opt, pos = wire.read-u32(encrypted-raw, pos)
+        rounds u32 = rounds-opt: {
+            ok -> it
+
+            -> 0
+        }
+        fixture-public, pos = read-fixture-bytes(encrypted-raw, pos)
+        fixture-encrypted, pos = read-fixture-bytes(encrypted-raw, pos)
+        cipher == 'aes256-ctr' && kdf == 'bcrypt' -> pass = pass
+        cipher != 'aes256-ctr' || kdf != 'bcrypt' -> pass = 0
+
+        salt-opt, salt-pos = wire.read-string(options, 0, 65536)
+        fixture-salt = salt-opt: {
+            ok -> it
+
+            -> ''
+        }
+        malformed-options []byte = with-cap(32)
+        malformed-options = wire.write-string(malformed-options, fixture-salt)
+        malformed = encrypted-key-envelope(cipher, kdf, malformed-options, rounds, fixture-public, fixture-encrypted)
+        encrypted-parse-fails(malformed, 'test-password') -> pass = pass
+        encrypted-parse-fails(malformed, 'test-password') == false -> pass = 0
+
+        extra-options []byte = with-cap(limits.add-i64(options.len(), 1))
+        extra-options.extend(options)
+        extra-options.push(0)
+        trailing = encrypted-key-envelope(cipher, kdf, extra-options, rounds, fixture-public, fixture-encrypted)
+        encrypted-parse-fails(trailing, 'test-password') -> pass = pass
+        encrypted-parse-fails(trailing, 'test-password') == false -> pass = 0
+
+        excessive = encrypted-key-envelope(cipher, kdf, options, 10001, fixture-public, fixture-encrypted)
+        encrypted-parse-fails(excessive, 'test-password') -> pass = pass
+        encrypted-parse-fails(excessive, 'test-password') == false -> pass = 0
+
+        truncated-encrypted = fixture-encrypted.slice(0, limits.sub-i64(fixture-encrypted.len(), 1))
+        truncated = encrypted-key-envelope(cipher, kdf, options, rounds, fixture-public, truncated-encrypted)
+        encrypted-parse-fails(truncated, 'test-password') -> pass = pass
+        encrypted-parse-fails(truncated, 'test-password') == false -> pass = 0
+    }
+    encrypted-raw.len() == 0 -> pass = 0
+
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

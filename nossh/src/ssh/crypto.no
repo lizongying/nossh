@@ -1,0 +1,746 @@
+# nossh/src/ssh/limits
+# nossh/src/ssh/wire
+
+; SSH key derivation, packet cryptography, and secret hygiene
+constant-time-eq = (a []byte, b []byte) (yes bool) {
+    yes = false
+    a.len() != b.len() -> return
+    diff = 0
+    i <- [0..a.len()): {
+        av = a[i]: {
+            ok -> it
+
+            -> 0
+        }
+        bv = b[i]: {
+            ok -> it
+
+            -> 0
+        }
+        diff = diff | (av ^ bv)
+    }
+    yes = diff == 0
+}
+
+wipe = (data []byte) {
+    data.fill(0)
+}
+
+to-array12 = (data []byte) (out ?[12]byte) {
+    out = err('crypto: expected 12-byte IV')
+    data.len() != 12 -> return
+    fixed [12]byte
+    i <- [0..12): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        fixed[i]: {
+            ok -> it = value
+
+            -> _
+        }
+    }
+    out = fixed
+}
+
+to-array16 = (data []byte) (out ?[16]byte) {
+    out = err('crypto: expected 16-byte key')
+    data.len() != 16 -> return
+    fixed [16]byte
+    i <- [0..16): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        fixed[i]: {
+            ok -> it = value
+
+            -> _
+        }
+    }
+    out = fixed
+}
+
+to-array32 = (data []byte) (out ?[32]byte) {
+    out = err('crypto: expected 32-byte key')
+    data.len() != 32 -> return
+    fixed [32]byte
+    i <- [0..32): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        fixed[i]: {
+            ok -> it = value
+
+            -> _
+        }
+    }
+    out = fixed
+}
+
+; RFC 4253 section 7.2. K is the complete mpint encoding, including its
+; uint32 length. Extension blocks hash K || H || all key material derived so far
+; for this field; separate fields restart with their own letter and session ID.
+derive-key = (k []byte, h []byte, session-id []byte, letter byte, need i64) (out []byte) {
+    need < 0 || need > 8160 -> return
+    k.len() < 4 -> return
+    h.len() != 32 && h.len() != 64 -> return
+    prefix []byte = with-cap(limits.add-i64(k.len(), h.len()))
+    prefix.extend(k)
+    prefix.extend(h)
+    acc []byte = with-cap(need)
+    first = true
+    (acc.len() < need) {
+        msg []byte = []
+        first -> {
+            msg = with-cap(limits.add-i64(limits.add-i64(prefix.len(), session-id.len()), 1))
+            msg.extend(prefix)
+            msg.push(letter)
+            msg.extend(session-id)
+        }
+        ! first -> {
+            msg = with-cap(limits.add-i64(prefix.len(), acc.len()))
+            msg.extend(prefix)
+            msg.extend(acc)
+        }
+        block []byte = []
+        h.len() == 64 -> {
+            value [64]byte = sha512.sha512(msg)
+            block = value.to-vec()
+        }
+        h.len() == 32 -> {
+            value [32]byte = sha256.sha256(msg)
+            block = value.to-vec()
+        }
+        block.len() == 0 -> return
+        acc.extend(block)
+        first = false
+    }
+    out = with-cap(need)
+    i <- [0..need): {
+        value = acc[i]: {
+            ok -> out.push(it)
+
+            -> return
+        }
+    }
+}
+
+fixed32-to-bytes = (data [32]byte) (out []byte) {
+    out = with-cap(32)
+    i <- [0..32): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        out.push(value)
+    }
+}
+
+fixed12-to-bytes = (data [12]byte) (out []byte) {
+    out = with-len(12)
+    i <- [0..12): {
+        out[i] = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+    }
+}
+
+gcm-nonce = (iv []byte, seq u64) (out ?[12]byte) {
+    out = err('crypto: invalid GCM IV')
+    iv.len() != 12 -> return
+    nonce [12]byte
+    i <- [0..12): {
+        value = iv[i]: {
+            ok -> it
+
+            -> 0
+        }
+        nonce[i]: {
+            ok -> it = value
+
+            -> _
+        }
+    }
+    i <- [0..8): {
+        shift = limits.mul-i64(i, 8)
+        nonce[limits.sub-i64(11, i)]: {
+            ok -> it = it ^ ((seq >> shift) & 255)
+
+            -> _
+        }
+    }
+    out = nonce
+}
+
+gcm-aad = (packet-length u32) (out []byte) {
+    out = with-len(4)
+    out[0] = (packet-length >> 24) & 255
+    out[1] = (packet-length >> 16) & 255
+    out[2] = (packet-length >> 8) & 255
+    out[3] = packet-length & 255
+}
+
+fixed16-to-bytes = (data [16]byte) (out []byte) {
+    out = with-cap(16)
+    i <- [0..16): {
+        value = data[i]: {
+            ok -> it
+
+            -> 0
+        }
+        out.push(value)
+    }
+}
+
+append-i64-be = (data []byte, value i64) (out []byte) {
+    out = data
+    i = 7
+    (i >= 0) {
+        out.push((value >> limits.mul-i64(i, 8)) & 255)
+        i = limits.sub-i64(i, 1)
+    }
+}
+
+; GHASH multiplication over the NIST big-endian bit representation.
+; Fixed-array intermediates avoid retaining views into temporary slice allocations.
+gf-mul-fixed = (x [16]byte, h [16]byte) (out [16]byte) {
+    z [16]byte
+    v [16]byte
+    i <- [0..16): {
+        z[i]: {
+            ok -> it = 0
+
+            -> _
+        }
+        h-byte = h[i]: {
+            ok -> it
+
+            -> 0
+        }
+        v[i]: {
+            ok -> it = h-byte
+
+            -> _
+        }
+    }
+    i <- [0..128): {
+        byte-index = limits.div-i64(i, 8)
+        bit-index = limits.sub-i64(7, i % 8)
+        x-byte = x[byte-index]: {
+            ok -> it
+
+            -> 0
+        }
+        ((x-byte >> bit-index) & 1) == 1 -> {
+            j <- [0..16): {
+                z-byte = z[j]: {
+                    ok -> it
+
+                    -> 0
+                }
+                v-byte = v[j]: {
+                    ok -> it
+
+                    -> 0
+                }
+                z[j]: {
+                    ok -> it = z-byte ^ v-byte
+
+                    -> _
+                }
+            }
+        }
+        last = v[15]: {
+            ok -> it
+
+            -> 0
+        }
+        low-bit = last & 1
+        j = 15
+        (j > 0) {
+            high = v[j]: {
+                ok -> it
+
+                -> 0
+            }
+            low = v[j - 1]: {
+                ok -> it
+
+                -> 0
+            }
+            v[j]: {
+                ok -> it = (high >> 1) | ((low & 1) << 7)
+
+                -> _
+            }
+            j = limits.sub-i64(j, 1)
+        }
+        first = v[0]: {
+            ok -> it
+
+            -> 0
+        }
+        v[0]: {
+            ok -> it = first >> 1
+
+            -> _
+        }
+        low-bit == 1 -> {
+            first = v[0]: {
+                ok -> it
+
+                -> 0
+            }
+            v[0]: {
+                ok -> it = first ^ 225
+
+                -> _
+            }
+        }
+    }
+    i <- [0..16): {
+        z-byte = z[i]: {
+            ok -> it
+
+            -> 0
+        }
+        out[i]: {
+            ok -> it = z-byte
+
+            -> _
+        }
+    }
+}
+
+gf-mul = (x []byte, h []byte) (out []byte) {
+    out = []
+    x.len() != 16 || h.len() != 16 -> return
+    x-array = to-array16(x): {
+        ok -> it
+
+        -> return
+    }
+    h-array = to-array16(h): {
+        ok -> it
+
+        -> return
+    }
+    product = gf-mul-fixed(x-array, h-array)
+    out = fixed16-to-bytes(product)
+}
+
+ghash-block-fixed = (state [16]byte, h [16]byte, data []byte) (out [16]byte) {
+    data.len() > 16 -> return
+    block [16]byte
+    i <- [0..16): {
+        value = 0
+        i < data.len() -> {
+            value = data[i]: {
+                ok -> it
+
+                -> 0
+            }
+        }
+        previous = state[i]: {
+            ok -> it
+
+            -> 0
+        }
+        block[i]: {
+            ok -> it = previous ^ value
+
+            -> _
+        }
+    }
+    out = gf-mul-fixed(block, h)
+}
+
+ghash-fixed = (h [16]byte, aad []byte, cipher []byte) (out [16]byte) {
+    y [16]byte
+    i <- [0..16): {
+        y[i]: {
+            ok -> it = 0
+
+            -> _
+        }
+    }
+    pos = 0
+    (pos < aad.len()) {
+        end = limits.add-i64(pos, 16)
+        end > aad.len() -> end = aad.len()
+        y = ghash-block-fixed(y, h, aad.slice(pos, end))
+        pos = end
+    }
+    pos = 0
+    (pos < cipher.len()) {
+        end = limits.add-i64(pos, 16)
+        end > cipher.len() -> end = cipher.len()
+        y = ghash-block-fixed(y, h, cipher.slice(pos, end))
+        pos = end
+    }
+    lengths []byte = with-cap(16)
+    lengths = append-i64-be(lengths, limits.mul-i64(aad.len(), 8))
+    lengths = append-i64-be(lengths, limits.mul-i64(cipher.len(), 8))
+    y = ghash-block-fixed(y, h, lengths)
+    out = y
+}
+
+ghash = (h []byte, aad []byte, cipher []byte) (out []byte) {
+    out = []
+    h.len() != 16 -> return
+    h-array = to-array16(h): {
+        ok -> it
+
+        -> return
+    }
+    digest = ghash-fixed(h-array, aad, cipher)
+    out = fixed16-to-bytes(digest)
+}
+
+gcm-seal = (key []byte, iv []byte, aad []byte, plain []byte) (out ?[]byte) {
+    out = err('crypto: GCM seal failed')
+    iv.len() != 12 -> return
+    key.len() != 16 && key.len() != 32 -> return
+    ek []byte = []
+    key.len() == 16 -> {
+        fixed128 ?= to-array16(key)
+        ek = aes.key-expand(fixed128)
+    }
+    key.len() == 32 -> {
+        fixed256 ?= to-array32(key)
+        ek = aes.key-expand-256(fixed256)
+    }
+    zero [16]byte
+    h [16]byte = aes.enc-block(zero, ek)
+    j0 []byte = with-cap(16)
+    j0.extend(iv)
+    j0.push(0)
+    j0.push(0)
+    j0.push(0)
+    j0.push(1)
+    j0-array ?= to-array16(j0)
+    mask [16]byte = aes.enc-block(j0-array, ek)
+    counter []byte = with-cap(16)
+    counter.extend(j0)
+    counter = inc-counter(counter)
+    counter-array ?= to-array16(counter)
+    cipher = aes-ctr.ctr-crypt(plain, counter-array, ek)
+    digest = ghash-fixed(h, aad, cipher)
+    tag []byte = with-cap(16)
+    i <- [0..16): {
+        mask-byte = mask[i]: {
+            ok -> it
+
+            -> 0
+        }
+        digest-byte = digest[i]: {
+            ok -> it
+
+            -> 0
+        }
+        tag.push(mask-byte ^ digest-byte)
+    }
+    sealed []byte = with-cap(limits.add-i64(cipher.len(), 16))
+    sealed.extend(cipher)
+    sealed.extend(tag)
+    out = sealed
+}
+
+gcm-open = (key []byte, iv []byte, aad []byte, sealed []byte) (out ?[]byte) {
+    out = err('crypto: GCM authentication failed')
+    sealed.len() < 16 -> return
+    iv.len() != 12 -> return
+    key.len() != 16 && key.len() != 32 -> return
+    ek []byte = []
+    key.len() == 16 -> {
+        fixed128 ?= to-array16(key)
+        ek = aes.key-expand(fixed128)
+    }
+    key.len() == 32 -> {
+        fixed256 ?= to-array32(key)
+        ek = aes.key-expand-256(fixed256)
+    }
+    zero [16]byte
+    h [16]byte = aes.enc-block(zero, ek)
+    j0 []byte = with-cap(16)
+    j0.extend(iv)
+    j0.push(0)
+    j0.push(0)
+    j0.push(0)
+    j0.push(1)
+    j0-array ?= to-array16(j0)
+    mask [16]byte = aes.enc-block(j0-array, ek)
+    cipher = sealed.slice(0, limits.sub-i64(sealed.len(), 16))
+    digest = ghash-fixed(h, aad, cipher)
+    tag = sealed.slice(limits.sub-i64(sealed.len(), 16), sealed.len())
+    diff = 0
+    i <- [0..16): {
+        mask-byte = mask[i]: {
+            ok -> it
+
+            -> 0
+        }
+        digest-byte = digest[i]: {
+            ok -> it
+
+            -> 0
+        }
+        tag-byte = tag[i]: {
+            ok -> it
+
+            -> 0
+        }
+        diff = diff | (tag-byte ^ (mask-byte ^ digest-byte))
+    }
+    diff != 0 -> return
+    counter []byte = with-cap(16)
+    counter.extend(j0)
+    counter = inc-counter(counter)
+    counter-array ?= to-array16(counter)
+    out = aes-ctr.ctr-crypt(cipher, counter-array, ek)
+}
+
+hkdf-extract-sha256 = (salt []byte, ikm []byte) (out [32]byte) {
+    out = hmac.hmac-sha256(salt, ikm)
+}
+
+hkdf-expand-sha256 = (prk []byte, info []byte, need i64) (out []byte) {
+    out = []
+    prk.len() != 32 || need < 0 || need > 8160 -> return
+    out = with-cap(need)
+    previous [32]byte
+    have-previous = false
+    counter = 1
+    (out.len() < need) {
+        msg []byte = with-cap(limits.add-i64(info.len(), 33))
+        have-previous -> {
+            i <- [0..32): {
+                value = previous[i]: {
+                    ok -> it
+
+                    -> 0
+                }
+                msg.push(value)
+            }
+        }
+        i <- [0..info.len()): {
+            value = info[i]: {
+                ok -> it
+
+                -> 0
+            }
+            msg.push(value)
+        }
+        msg.push(counter)
+        block [32]byte = hmac.hmac-sha256(prk, msg)
+        i <- [0..32): {
+            value = block[i]: {
+                ok -> it
+
+                -> 0
+            }
+            previous[i]: {
+                ok -> it = value
+
+                -> _
+            }
+        }
+        have-previous = true
+        room = limits.sub-i64(need, out.len())
+        room > 32 -> room = 32
+        i <- [0..room): {
+            value = previous[i]: {
+                ok -> it
+
+                -> 0
+            }
+            out.push(value)
+        }
+        counter = limits.add-i64(counter, 1)
+    }
+}
+
+seal-gcm = (key []byte, iv []byte, seq u64, packet-length u32, inner []byte) (out ?[]byte) {
+    nonce ?= gcm-nonce(iv, seq)
+    aad = gcm-aad(packet-length)
+    out = gcm-seal(key, fixed12-to-bytes(nonce), aad, inner)
+}
+
+open-gcm = (key []byte, iv []byte, seq u64, packet-length u32, sealed []byte) (out ?[]byte) {
+    nonce ?= gcm-nonce(iv, seq)
+    aad = gcm-aad(packet-length)
+    out = gcm-open(key, fixed12-to-bytes(nonce), aad, sealed)
+}
+
+inc-counter = (source []byte) (counter []byte) {
+    counter = source
+    counter.len() == 0 -> return
+    i = limits.sub-i64(counter.len(), 1)
+    (i >= 0) {
+        value = counter[i]: {
+            ok -> it
+
+            -> 0
+        }
+        value = limits.add-i64(value, 1)
+        counter[i]: {
+            ok -> it = value & 255
+
+            -> _
+        }
+        value & 255 == 0 -> {
+            i = limits.sub-i64(i, 1)
+        }
+        value & 255 != 0 -> break
+    }
+}
+
+advance-counter = (source []byte, blocks i64) (counter []byte) {
+    counter = source
+    counter.len() != 16 || blocks < 0 -> return
+    i = 0
+    (i < blocks) {
+        counter = inc-counter(counter)
+        i = limits.add-i64(i, 1)
+    }
+}
+
+; RFC 4253 authenticates the 32-bit packet sequence number in network byte
+; order, followed by the plaintext packet length and ciphertext for EtM.
+etm-mac = (mac-key []byte, digest str, seq u64, cipher []byte) (out []byte) {
+    msg []byte = with-cap(limits.add-i64(4, cipher.len()))
+    i <- [0..4): {
+        msg.push((seq >> limits.mul-i64(limits.sub-i64(3, i), 8)) & 255)
+    }
+    msg.extend(cipher)
+    digest == 'hmac-sha2-512' -> {
+        mac [64]byte = hmac.hmac-sha512(mac-key, msg)
+        out = mac.to-vec()
+        return
+    }
+    digest == 'hmac-sha2-256' -> {
+        mac [32]byte = hmac.hmac-sha256(mac-key, msg)
+        out = mac.to-vec()
+    }
+}
+
+ctr-crypt = (key []byte, data []byte, state []byte) (out []byte) {
+    state.len() != 16 -> return
+    block-counter [16]byte
+    i <- [0..16): {
+        value = state[i]: {
+            ok -> it
+
+            -> 0
+        }
+        block-counter[i]: {
+            ok -> it = value
+
+            -> _
+        }
+    }
+    key.len() == 16 -> {
+        fixed128-opt = to-array16(key)
+        fixed128 [16]byte
+        fixed128-opt: {
+            ok -> {
+                fixed128 = it
+                out = aes-ctr.crypt-128(data, fixed128, block-counter)
+            }
+
+            -> return
+        }
+        return
+    }
+    key.len() == 32 -> {
+        fixed256-opt = to-array32(key)
+        fixed256 [32]byte
+        fixed256-opt: {
+            ok -> {
+                fixed256 = it
+                out = aes-ctr.crypt-256(data, fixed256, block-counter)
+            }
+
+            -> return
+        }
+    }
+}
+
+peek-ctr-length = (key []byte, state []byte, first []byte) (out ?u32) {
+    out = err('crypto: invalid CTR packet header')
+    first.len() != 16 -> return
+    plain = ctr-crypt(key, first, state)
+    plain.len() != 16 -> return
+    length-opt, pos = wire.read-u32(plain, 0)
+    length = length-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != 4 -> return
+    out = length
+}
+
+; OpenSSH EtM leaves the packet length plaintext, encrypts only the inner
+; packet, and authenticates sequence || packet_length || ciphertext.
+seal-ctr = (key []byte, mac-key []byte, digest str, seq u64, packet-length u32, inner []byte, state []byte) (out ?[]byte, counter []byte) {
+    out = err('crypto: CTR seal failed')
+    counter = with-cap(16)
+    counter.extend(state)
+    counter.len() != 16 -> return
+    key.len() != 16 && key.len() != 32 -> return
+    packet-length.to-i64() != inner.len() -> return
+    inner.len() < 12 || inner.len() % 16 != 0 -> return
+    header []byte = with-cap(4)
+    header.push((packet-length >> 24) & 255)
+    header.push((packet-length >> 16) & 255)
+    header.push((packet-length >> 8) & 255)
+    header.push(packet-length & 255)
+    cipher = ctr-crypt(key, inner, counter)
+    cipher.len() != inner.len() -> return
+    authenticated []byte = with-cap(limits.add-i64(header.len(), cipher.len()))
+    authenticated.extend(header)
+    authenticated.extend(cipher)
+    tag = etm-mac(mac-key, digest, seq, authenticated)
+    tag.len() == 0 -> return
+    combined []byte = with-cap(limits.add-i64(authenticated.len(), tag.len()))
+    combined.extend(authenticated)
+    combined.extend(tag)
+    blocks = limits.div-i64(limits.add-i64(inner.len(), 15), 16)
+    counter = advance-counter(counter, blocks)
+    out = combined
+}
+
+open-ctr = (key []byte, mac-key []byte, digest str, seq u64, sealed []byte, tag []byte, state []byte) (out ?[]byte, counter []byte) {
+    out = err('crypto: MAC verification failed')
+    counter = with-cap(16)
+    counter.extend(state)
+    sealed.len() < 16 -> return
+    expected = etm-mac(mac-key, digest, seq, sealed)
+    expected.len() == 0 || constant-time-eq(expected, tag) == false -> return
+    counter.len() != 16 -> return
+    key.len() != 16 && key.len() != 32 -> return
+    length-opt, pos = wire.read-u32(sealed, 0)
+    length = length-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != 4 || length.to-i64() != limits.sub-i64(sealed.len(), 4) -> return
+    length < 12 || length % 16 != 0 -> return
+    cipher = sealed.slice(4, sealed.len())
+    plain = ctr-crypt(key, cipher, counter)
+    plain.len() != cipher.len() || plain.len() < 12 -> return
+    blocks = limits.div-i64(limits.add-i64(cipher.len(), 15), 16)
+    counter = advance-counter(counter, blocks)
+    out = plain
+}

@@ -1,0 +1,302 @@
+# nossh/src/ssh/buffer
+# nossh/src/ssh/crypto
+# nossh/src/ssh/random
+# nossh/src/ssh/wire
+
+from-hex = (text str) (out []byte) {
+    out = text.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+}
+
+main-fn = () {
+    pass = 1
+    raw []byte = with-cap(128)
+    mpint-byte []byte = with-cap(1)
+    mpint-byte.push(127)
+    raw = wire.write-string(raw, 'ssh-2.0-test')
+    raw = wire.write-u32(raw, 123456)
+    raw = wire.write-mpint(raw, mpint-byte)
+    pos = 0
+    text-opt, pos = wire.read-string(raw, pos, 64)
+    text = text-opt: {
+        ok -> it
+
+        -> ''
+    }
+    text == 'ssh-2.0-test' -> pass = pass
+    text != 'ssh-2.0-test' -> pass = 0
+    number-opt, pos = wire.read-u32(raw, pos)
+    number = number-opt: {
+        ok -> it
+
+        -> 0
+    }
+    number == 123456 -> pass = pass
+    number != 123456 -> pass = 0
+    integer-opt, pos = wire.read-mpint(raw, pos)
+    integer = integer-opt: {
+        ok -> it
+
+        -> []
+    }
+    integer.len() == 1 -> pass = pass
+    integer.len() != 1 -> pass = 0
+    pos == raw.len() -> pass = pass
+    pos != raw.len() -> pass = 0
+
+    sign-mpint = from-hex('80010203')
+    sign-encoded []byte = []
+    sign-encoded = wire.write-mpint(sign-encoded, sign-mpint)
+    sign-encoded.to-hex-lower() == '000000050080010203' -> pass = pass
+    sign-encoded.to-hex-lower() != '000000050080010203' -> pass = 0
+    zero-prefix = from-hex('0000010203')
+    zero-encoded []byte = []
+    zero-encoded = wire.write-mpint(zero-encoded, zero-prefix)
+    zero-encoded.to-hex-lower() == '00000003010203' -> pass = pass
+    zero-encoded.to-hex-lower() != '00000003010203' -> pass = 0
+    all-zero-mpint = from-hex('000000')
+    all-zero-encoded []byte = []
+    all-zero-encoded = wire.write-mpint(all-zero-encoded, all-zero-mpint)
+    all-zero-encoded.to-hex-lower() == '0000000100' -> pass = pass
+    all-zero-encoded.to-hex-lower() != '0000000100' -> pass = 0
+
+    queue-data []byte = with-cap(16)
+    queue-pos = 0
+    queue-data, queue-pos, ok = buffer.buf-push(queue-data, queue-pos, 32, 'abc'.to-bytes())
+    ! ok -> pass = 0
+    taken-opt, queue-data, queue-pos = buffer.buf-take(queue-data, queue-pos, 2)
+    taken = taken-opt: {
+        ok -> it
+
+        -> []
+    }
+    taken.len() == 2 -> pass = pass
+    taken.len() != 2 -> pass = 0
+    buffer.buf-len(queue-data, queue-pos) == 1 -> pass = pass
+    buffer.buf-len(queue-data, queue-pos) != 1 -> pass = 0
+
+    entropy = random.random-bytes(32): {
+        ok -> it
+
+        -> []
+    }
+    entropy.len() == 32 -> pass = pass
+    entropy.len() != 32 -> pass = 0
+
+    key []byte = with-len(16)
+    key.fill(7)
+    iv []byte = with-len(12)
+    iv.fill(9)
+    inner = 'packet payload'.to-bytes()
+    packet-length u32 = (inner.len() + 5) & 4294967295
+    sealed = crypto.seal-gcm(key, iv, 42, packet-length, inner): {
+        ok -> it
+
+        -> []
+    }
+    sealed.len() == inner.len() + 16 -> pass = pass
+    sealed.len() != inner.len() + 16 -> pass = 0
+    opened = crypto.open-gcm(key, iv, 42, packet-length, sealed): {
+        ok -> it
+
+        -> []
+    }
+    crypto.constant-time-eq(opened, inner) -> pass = pass
+    crypto.constant-time-eq(opened, inner) == false -> pass = 0
+    bad = crypto.open-gcm(key, iv, 43, packet-length, sealed): {
+        ok -> 1
+
+        -> 0
+    }
+    bad == 0 -> pass = pass
+    bad != 0 -> pass = 0
+
+    nonce-iv = '000102030405060708090a0b'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nonce-opt = crypto.gcm-nonce(nonce-iv, 72623859790382856)
+    nonce [12]byte
+    nonce-opt: {
+        ok -> nonce = it
+
+        -> pass = 0
+    }
+    nonce-bytes = crypto.fixed12-to-bytes(nonce)
+    nonce-bytes.to-hex-lower() == '00010203050705030d0f0d03' -> pass = pass
+    nonce-bytes.to-hex-lower() != '00010203050705030d0f0d03' -> pass = 0
+
+    nist-key = '2b7e151628aed2a6abf7158809cf4f3c'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-iv = 'f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-plain []byte = with-cap(64)
+    nist-part = '6bc1bee22e409f96e93d7e117393172a'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-plain.extend(nist-part)
+    nist-part = 'ae2d8a571e03ac9c9eb76fac45af8e51'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-plain.extend(nist-part)
+    nist-part = '30c81c46a35ce411e5fbc1191a0a52ef'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-plain.extend(nist-part)
+    nist-part = 'f69f2445df4f9b17ad2b417be66c3710'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-plain.extend(nist-part)
+    nist-cipher = crypto.ctr-crypt(nist-key, nist-plain, nist-iv)
+    nist-expected []byte = with-cap(64)
+    nist-part = '874d6191b620e3261bef6864990db6ce'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-expected.extend(nist-part)
+    nist-part = '9806f66b7970fdff8617187bb9fffdff'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-expected.extend(nist-part)
+    nist-part = '5ae4df3edbd5d35e5b4f09020db03eab'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-expected.extend(nist-part)
+    nist-part = '1e031dda2fbe03d1792170a0f3009cee'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    nist-expected.extend(nist-part)
+    crypto.constant-time-eq(nist-cipher, nist-expected) -> pass = pass
+    crypto.constant-time-eq(nist-cipher, nist-expected) == false -> pass = 0
+
+    ctr-inner []byte = with-cap(32)
+    ctr-inner.push(17)
+    ctr-inner.extend(inner)
+    i <- [0..17): {
+        ctr-inner.push(0)
+    }
+    ctr-length u32 = ctr-inner.len() & 4294967295
+    counter []byte = with-len(16)
+    counter.fill(0)
+    start-counter = counter.slice(0, counter.len())
+    mac-key []byte = with-len(32)
+    mac-key.fill(11)
+    encrypted-opt, counter = crypto.seal-ctr(key, mac-key, 'hmac-sha2-256', 7, ctr-length, ctr-inner, start-counter)
+    encrypted = encrypted-opt: {
+        ok -> it
+
+        -> []
+    }
+    tag-len = 32
+    cipher = encrypted.slice(0, encrypted.len() - tag-len)
+    tag = encrypted.slice(encrypted.len() - tag-len, encrypted.len())
+    tag.to-hex-lower() == 'b820a0e5f03a3f3b7e86a0ba8d9681ce267741943fff4712f766ae32a6e312a6' -> pass = pass
+    tag.to-hex-lower() != 'b820a0e5f03a3f3b7e86a0ba8d9681ce267741943fff4712f766ae32a6e312a6' -> pass = 0
+    clear-length-opt, clear-length-pos = wire.read-u32(cipher, 0)
+    clear-length u32 = 0
+    clear-length-opt: {
+        ok -> clear-length = it
+
+        -> pass = 0
+    }
+    clear-length == ctr-length -> pass = pass
+    clear-length != ctr-length -> pass = 0
+    clear-length-pos == 4 -> pass = pass
+    clear-length-pos != 4 -> pass = 0
+    decrypted-opt, open-counter = crypto.open-ctr(key, mac-key, 'hmac-sha2-256', 7, cipher, tag, start-counter)
+    decrypted = decrypted-opt: {
+        ok -> it
+
+        -> []
+    }
+    crypto.constant-time-eq(decrypted, ctr-inner) -> pass = pass
+    crypto.constant-time-eq(decrypted, ctr-inner) == false -> pass = 0
+    crypto.constant-time-eq(counter, open-counter) -> pass = pass
+    crypto.constant-time-eq(counter, open-counter) == false -> pass = 0
+    bad-tag []byte = with-cap(tag.len())
+    first-tag = tag[0]: {
+        ok -> it
+
+        -> 0
+    }
+    bad-tag.push(first-tag ^ 1)
+    bad-tag.extend(tag.slice(1, tag.len()))
+    rejected = crypto.open-ctr(key, mac-key, 'hmac-sha2-256', 7, cipher, bad-tag, start-counter): {
+        ok -> 1
+
+        -> 0
+    }
+    rejected == 0 -> pass = pass
+    rejected != 0 -> pass = 0
+    wrong-seq = crypto.open-ctr(key, mac-key, 'hmac-sha2-256', 8, cipher, tag, start-counter): {
+        ok -> 1
+
+        -> 0
+    }
+    wrong-seq == 0 -> pass = pass
+    wrong-seq != 0 -> pass = 0
+
+    mac-key-512 []byte = with-len(64)
+    mac-key-512.fill(11)
+    encrypted-512-opt, counter-512 = crypto.seal-ctr(key, mac-key-512, 'hmac-sha2-512', 7, ctr-length, ctr-inner, start-counter)
+    encrypted-512 = encrypted-512-opt: {
+        ok -> it
+
+        -> []
+    }
+    tag-512 = encrypted-512.slice(encrypted-512.len() - 64, encrypted-512.len())
+    tag-512.to-hex-lower() == '4131dfa2c877849f7e5efc50764c36d4ea5891ba617900fbf01936841358250ecf05734ca9db35168a79f08a778faa5a16f118540749832c40e54b18604b47ee' -> pass = pass
+    tag-512.to-hex-lower() != '4131dfa2c877849f7e5efc50764c36d4ea5891ba617900fbf01936841358250ecf05734ca9db35168a79f08a778faa5a16f118540749832c40e54b18604b47ee' -> pass = 0
+    cipher-512 = encrypted-512.slice(0, encrypted-512.len() - 64)
+    decrypted-512-opt, open-counter-512 = crypto.open-ctr(key, mac-key-512, 'hmac-sha2-512', 7, cipher-512, tag-512, start-counter)
+    decrypted-512 = decrypted-512-opt: {
+        ok -> it
+
+        -> []
+    }
+    crypto.constant-time-eq(decrypted-512, ctr-inner) -> pass = pass
+    crypto.constant-time-eq(decrypted-512, ctr-inner) == false -> pass = 0
+    crypto.constant-time-eq(counter-512, open-counter-512) -> pass = pass
+    crypto.constant-time-eq(counter-512, open-counter-512) == false -> pass = 0
+
+    derived = crypto.derive-key(key, entropy, entropy, 65, 80)
+    derived.len() == 80 -> pass = pass
+    derived.len() != 80 -> pass = 0
+
+    kdf-key = from-hex('000000100102030405060708090a0b0c0d0e0f10')
+    kdf-hash = from-hex('2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40')
+    kdf-session = from-hex('4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60')
+    kdf-expected = from-hex('7895477c6c0db89c8c2fb77c1a40bef7fe993cf77283c6e9c212915ae0c80677074670d4448fb1400eb4ada630365a043dc74e26edb929ffc6ff20a008302e1ea14d2db0df83b4dffef958ba2b6b56be')
+    kdf-derived = crypto.derive-key(kdf-key, kdf-hash, kdf-session, 65, 80)
+    crypto.constant-time-eq(kdf-derived, kdf-expected) -> pass = pass
+    crypto.constant-time-eq(kdf-derived, kdf-expected) == false -> pass = 0
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()
