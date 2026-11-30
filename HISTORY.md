@@ -1,5 +1,10 @@
 # nossh Release History
 
+## v0.1.5
+
+- feat(release): publish platform-independent nossh-ast.zip asset via `no pack` for `no add nossh@...` consumers
+- build: enable pack step in release workflow so every tagged release ships precompiled AST
+
 ## v0.1.4
 
 - fix(ci): pin compiler to v0.4.45 so FFI pointer cast and slice method codegen fixes are used

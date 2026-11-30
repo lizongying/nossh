@@ -3,6 +3,7 @@ name: Release
 # Tag push (vX.Y.Z) 或手动触发时发布 GitHub Release：
 #   - body 取 HISTORY.md 首个 "## " 段落（history.sh）
 #   - assets 为多平台 nossh 可执行文件（build-nolang 用 zig 交叉编译）+ checksums
+#     + 平台无关的预编译 AST 包 nossh-ast.zip（供 `no add nossh@...` 消费）
 #
 # nossh 是纯 Nolang CLI（无 SDL/shim 依赖），可像普通 nolang app 一样用
 # build-nolang 在单个 ubuntu runner 上交叉编译 linux/darwin/windows 多平台。
@@ -53,6 +54,8 @@ jobs:
           version: '0.4.45'
           entry: nossh
           name: nossh
+          pack: 'true'
+          pack-entry: nossh
           targets: >-
             linux/amd64,
             linux/arm64,
