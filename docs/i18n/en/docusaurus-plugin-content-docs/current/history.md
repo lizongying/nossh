@@ -7,6 +7,11 @@ sidebar_position: 2
 This page collects Nolang release records for each version, kept consistent with the root `HISTORY.md`.
 
 
+## v0.1.6
+
+- feat(docs): document `no install` for binaries and `no add` for the prebuilt AST package
+- fix(release): append -v<version> to binary asset names so `no install nossh@github.com/lizongying/nossh` resolves
+
 ## v0.1.5
 
 - feat(release): publish platform-independent nossh-ast.zip asset via `no pack` for `no add nossh@...` consumers

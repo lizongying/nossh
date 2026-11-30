@@ -1,5 +1,10 @@
 # nossh Release History
 
+## v0.1.6
+
+- feat(docs): document `no install` for binaries and `no add` for the prebuilt AST package
+- fix(release): append -v<version> to binary asset names so `no install nossh@github.com/lizongying/nossh` resolves
+
 ## v0.1.5
 
 - feat(release): publish platform-independent nossh-ast.zip asset via `no pack` for `no add nossh@...` consumers

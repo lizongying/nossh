@@ -68,6 +68,34 @@ jobs:
           output-dir: dist-release
           windows-pdb: 'false'
 
+      # `no install <tool>@<repo>` resolves assets as
+      # `<tool>-<os>-<arch>-<version>[.exe]` (e.g. nossh-darwin-arm64-v0.1.6).
+      # build-nolang emits unsuffixed names, so append -v<version> here.
+      # Skip *.zip: the platform-independent ast.zip must stay nossh-ast.zip
+      # for `no add` (pkg.ReleaseASTAssetName).
+      - name: Append version to binary names
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          shopt -s nullglob
+          cd dist-release
+          for f in nossh-*; do
+            case "$f" in
+              *.zip) continue ;;
+              checksums-*) continue ;;
+            esac
+            if [[ "$f" == *.exe ]]; then
+              mv -n "$f" "${f%.exe}-v${VER}.exe"
+            else
+              mv -n "$f" "${f}-v${VER}"
+            fi
+          done
+          echo "--- Versioned binaries ---"
+          ls -lh nossh-*
+
       - name: Generate checksums
         shell: bash
         run: |
