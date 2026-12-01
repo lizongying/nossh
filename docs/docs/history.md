@@ -19,6 +19,8 @@ sidebar_position: 2
 - fix(auth): release identity list entries explicitly after authentication on compiler v0.4.47
 - build: pin package and CI workflows to compiler v0.4.47
 - test(interop): cover exec, forwarding, pty and ProxyJump against a local SSH server
+- fix(ci): create tmp directory before tests on clean checkouts
+- ci: publish POSIX targets only because nossh requires POSIX FFI
 
 ## v0.1.6
 

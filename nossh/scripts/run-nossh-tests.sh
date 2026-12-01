@@ -24,6 +24,7 @@ set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT" || exit 2
+mkdir -p "$ROOT/tmp" || exit 2
 
 NO=${NO:-$(command -v no 2>/dev/null || true)}
 if [ -z "$NO" ] && [ -x "$ROOT/bin/no" ]; then
