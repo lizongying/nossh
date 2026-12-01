@@ -1,0 +1,212 @@
+# nossh/src/ssh/auth
+# nossh/src/ssh/crypto
+# nossh/src/ssh/kex
+# nossh/src/ssh/keys
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+# nossh/src/ssh/wire
+
+arg-value = (index i64) (out str) {
+    out = ''
+    value-opt = os.arg(index)
+    value = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = value
+}
+
+drain-global-requests = (state transport) (out transport) {
+    out = state
+    (out.status == 0) {
+        mask = posix.wait-fd(out.fd, posix.POLL-IN, 100)
+        mask <= 0 -> return
+        out = transport.recv-packet(out)
+        out.status != 0 -> return
+        message = transport.message-type(out)
+        message == transport.MSG-DEBUG -> {
+            display-opt = out.payload[1]: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth gate: malformed debug packet')
+                    return
+                }
+            }
+            display-opt.to-i64() > 1 -> {
+                out = transport.fail(out, 'auth gate: malformed debug packet')
+                return
+            }
+            debug-opt, debug-pos = wire.read-string(out.payload, 2, 4096)
+            debug = debug-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth gate: malformed debug packet')
+                    return
+                }
+            }
+            _ = debug
+            language-opt, language-pos = wire.read-string(out.payload, debug-pos, 4096)
+            language = language-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth gate: malformed debug packet')
+                    return
+                }
+            }
+            _ = language
+            language-pos != out.payload.len() -> {
+                out = transport.fail(out, 'auth gate: malformed debug packet')
+                return
+            }
+            continue
+        }
+        message != transport.MSG-GLOBAL-REQUEST -> {
+            out = transport.fail(out, 'auth gate: unexpected post-auth packet ' - message)
+            return
+        }
+        name-opt, pos = wire.read-string(out.payload, 1, 256)
+        name = name-opt: {
+            ok -> it
+
+            -> {
+                out = transport.fail(out, 'auth gate: malformed global request')
+                return
+            }
+        }
+        _ = name
+        want-opt = out.payload[pos]: {
+            ok -> it
+
+            -> {
+                out = transport.fail(out, 'auth gate: malformed global request')
+                return
+            }
+        }
+        pos == out.payload.len() || want-opt.to-i64() > 1 -> {
+            out = transport.fail(out, 'auth gate: malformed global request')
+            return
+        }
+        want-opt.to-i64() == 1 -> {
+            reply []byte = with-cap(1)
+            reply.push(transport.MSG-REQUEST-FAILURE)
+            out = transport.send-packet(out, reply)
+        }
+    }
+}
+
+main-fn = () {
+    host = arg-value(1)
+    port-text = arg-value(2)
+    known-path = arg-value(3)
+    key-path = arg-value(4)
+    username = arg-value(5)
+    mode = arg-value(6)
+    host.len() == 0 || known-path.len() == 0 || key-path.len() == 0 || username.len() == 0 -> {
+        print('AUTH-CLIENT-FAILED arguments')
+        os.exit(1)
+    }
+    port-opt = port-text.to-i64()
+    port = 0
+    port-opt: {
+        ok -> port = it
+
+        -> {
+            print('AUTH-CLIENT-FAILED port')
+            os.exit(1)
+        }
+    }
+    known-raw = fs.read-file(known-path)
+    known-opt = known-raw.to-str()
+    known-hosts = known-opt: {
+        ok -> it
+
+        -> {
+            print('AUTH-CLIENT-FAILED known-hosts')
+            os.exit(1)
+        }
+    }
+    key-raw = fs.read-file(key-path)
+    key-text-opt = key-raw.to-str()
+    key-text = key-text-opt: {
+        ok -> it
+
+        -> {
+            print('AUTH-CLIENT-FAILED key-read')
+            os.exit(1)
+        }
+    }
+    key-opt = keys.parse-private-key(key-text, '')
+    key keys.private-key
+    key-opt: {
+        ok -> key = it
+
+        -> {
+            print('AUTH-CLIENT-FAILED key-parse')
+            os.exit(1)
+        }
+    }
+    dial-opt = net.dial-to(host, port)
+    connection net.conn
+    dial-opt: {
+        ok -> connection = it
+
+        -> {
+            print('AUTH-CLIENT-FAILED dial')
+            key.leave()
+            os.exit(1)
+        }
+    }
+    fd = connection.fd-of()
+    posix.set-nonblock(fd)
+    state = transport.init(fd, true)
+    state = kex.client-handshake(state, host, port, known-hosts)
+    state.status != 0 -> {
+        print('AUTH-CLIENT-FAILED ' - state.last-error)
+        state.leave()
+        key.leave()
+        os.exit(1)
+    }
+    state, info = auth.client-authenticate(state, username, '', key, [
+        'publickey',
+    ], [])
+    state.status != 0 || info.authenticated == false -> {
+        print('AUTH-CLIENT-FAILED ' - state.last-error)
+        state.leave()
+        key.leave()
+        os.exit(1)
+    }
+    print('AUTH-CLIENT-OK ' - state.cipher-in - ' ' - state.cipher-out)
+    mode == 'rekey' -> {
+        state = drain-global-requests(state)
+        state.status != 0 -> {
+            print('AUTH-CLIENT-REKEY-FAILED ' - state.last-error)
+            state.leave()
+            key.leave()
+            os.exit(1)
+        }
+        session-id = transport.own-bytes(state.session-id)
+        state = kex.client-rekey(state, host, port, known-hosts)
+        state.status != 0 -> {
+            print('AUTH-CLIENT-REKEY-FAILED ' - state.last-error)
+            state.leave()
+            key.leave()
+            os.exit(1)
+        }
+        crypto.constant-time-eq(session-id, state.session-id) == false -> {
+            print('AUTH-CLIENT-REKEY-FAILED session-id')
+            state.leave()
+            key.leave()
+            os.exit(1)
+        }
+        print('AUTH-CLIENT-REKEY-OK ' - state.cipher-in - ' ' - state.cipher-out)
+    }
+    state = transport.send-disconnect(state, 11, 'nossh authentication gate complete')
+    state.leave()
+    key.leave()
+}
+
+main-fn()

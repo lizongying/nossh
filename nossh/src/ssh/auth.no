@@ -1,0 +1,1078 @@
+# nossh/src/ssh/crypto
+# nossh/src/ssh/keys
+# nossh/src/ssh/limits
+# nossh/src/ssh/transport
+# nossh/src/ssh/wire
+
+; SSH user authentication. The client and server state machines share the same
+; strict payload builders so public-key signatures cover exactly the wire fields.
+MSG-USERAUTH-REQUEST = 50
+MSG-USERAUTH-FAILURE = 51
+MSG-USERAUTH-SUCCESS = 52
+MSG-USERAUTH-BANNER = 53
+MSG-USERAUTH-PK-OK = 60
+MSG-INFO-REQUEST = 60
+MSG-INFO-RESPONSE = 61
+
+user-policy {
+    username str
+    methods []str
+    password str
+    authorized-keys str
+    allow-none bool
+    allow-shell bool
+    allow-exec bool
+    allow-sftp bool
+    allow-forward bool
+    sftp-root str
+    kbd-prompt str
+    kbd-answer str
+}
+
+auth-result {
+    username str
+    authenticated bool
+    methods []str
+}
+
+fail = (state transport, message str) (out transport, info auth-result) {
+    out = state
+    info.username = ''
+    info.authenticated = false
+    info.methods = []
+    state.status != 0 -> return
+    out = transport.fail(state, message)
+}
+
+has-method = (methods []str, name str) (yes bool) {
+    yes = false
+    i <- methods: {
+        i == name -> yes = true
+    }
+}
+
+policy-methods = (policy user-policy) (out []str) {
+    out = with-cap(policy.methods.len())
+    i <- policy.methods: {
+        out.push(i)
+    }
+    out.len() > 0 -> return
+    out = with-cap(4)
+    policy.allow-none -> out.push('none')
+    policy.password.len() > 0 -> out.push('password')
+    policy.authorized-keys.len() > 0 -> out.push('publickey')
+    policy.kbd-prompt.len() > 0 -> out.push('keyboard-interactive')
+}
+
+find-policy = (policies []user-policy, username str) (out user-policy, found bool) {
+    out.username = username
+    out.methods = []
+    out.allow-none = false
+    out.allow-shell = false
+    out.allow-exec = false
+    out.allow-sftp = false
+    out.allow-forward = false
+    found = false
+    i <- policies: {
+        i.username == username -> {
+            out.username = i.username
+            out.methods = with-cap(i.methods.len())
+            method <- i.methods: {
+                out.methods.push(method)
+            }
+            out.password = i.password
+            out.authorized-keys = i.authorized-keys
+            out.allow-none = i.allow-none
+            out.allow-shell = i.allow-shell
+            out.allow-exec = i.allow-exec
+            out.allow-sftp = i.allow-sftp
+            out.allow-forward = i.allow-forward
+            out.sftp-root = i.sftp-root
+            out.kbd-prompt = i.kbd-prompt
+            out.kbd-answer = i.kbd-answer
+            found = true
+            return
+        }
+    }
+}
+
+signed-data = (session-id []byte, username str, service str, algorithm str, blob []byte) (out []byte) {
+    out = with-cap(limits.add-i64(session-id.len(), limits.add-i64(username.len(), limits.add-i64(service.len(), limits.add-i64(algorithm.len(), blob.len())))))
+    out = wire.write-bytes(out, session-id)
+    out.push(MSG-USERAUTH-REQUEST)
+    out = wire.write-string(out, username)
+    out = wire.write-string(out, service)
+    out = wire.write-string(out, 'publickey')
+    out.push(1)
+    out = wire.write-string(out, algorithm)
+    out = wire.write-bytes(out, blob)
+}
+
+request-none-payload = (username str) (out []byte) {
+    out = with-cap(limits.add-i64(username.len(), 32))
+    out.push(MSG-USERAUTH-REQUEST)
+    out = wire.write-string(out, username)
+    out = wire.write-string(out, 'ssh-connection')
+    out = wire.write-string(out, 'none')
+}
+
+request-password-payload = (username str, password str) (out ?[]byte) {
+    out = err('auth: password too large')
+    password.len() > limits.MAX-STRING -> return
+    packet []byte = with-cap(limits.add-i64(limits.add-i64(username.len(), password.len()), 48))
+    packet.push(MSG-USERAUTH-REQUEST)
+    packet = wire.write-string(packet, username)
+    packet = wire.write-string(packet, 'ssh-connection')
+    packet = wire.write-string(packet, 'password')
+    packet.push(0)
+    packet = wire.write-string(packet, password)
+    out = packet
+}
+
+request-publickey-payload = (username str, algorithm str, blob []byte, signature []byte) (out ?[]byte) {
+    out = err('auth: public key too large')
+    username.len() > limits.MAX-STRING || algorithm.len() > 64 || blob.len() > limits.MAX-STRING || signature.len() > limits.MAX-MPINT -> return
+    signed = signature.len() > 0
+    packet []byte = with-cap(limits.add-i64(limits.add-i64(username.len(), blob.len()), limits.add-i64(algorithm.len(), signature.len())))
+    packet.push(MSG-USERAUTH-REQUEST)
+    packet = wire.write-string(packet, username)
+    packet = wire.write-string(packet, 'ssh-connection')
+    packet = wire.write-string(packet, 'publickey')
+    signed -> packet.push(1)
+    ! signed -> packet.push(0)
+    packet = wire.write-string(packet, algorithm)
+    packet = wire.write-bytes(packet, blob)
+    signed -> packet = wire.write-bytes(packet, signature)
+    out = packet
+}
+
+request-kbd-payload = (username str, language str, submethods str) (out ?[]byte) {
+    out = err('auth: keyboard-interactive request too large')
+    username.len() > limits.MAX-STRING || language.len() > 256 || submethods.len() > 1024 -> return
+    packet []byte = with-cap(limits.add-i64(username.len(), 1280))
+    packet.push(MSG-USERAUTH-REQUEST)
+    packet = wire.write-string(packet, username)
+    packet = wire.write-string(packet, 'ssh-connection')
+    packet = wire.write-string(packet, 'keyboard-interactive')
+    packet = wire.write-string(packet, language)
+    packet = wire.write-string(packet, submethods)
+    out = packet
+}
+
+info-request-payload = (name str, instruction str, prompt str) (out ?[]byte) {
+    out = err('auth: keyboard-interactive prompt too large')
+    name.len() > 256 || instruction.len() > 4096 || prompt.len() > 1024 -> return
+    packet []byte = with-cap(limits.add-i64(limits.add-i64(name.len(), instruction.len()), prompt.len()))
+    packet.push(MSG-INFO-REQUEST)
+    packet = wire.write-string(packet, name)
+    packet = wire.write-string(packet, instruction)
+    packet = wire.write-string(packet, '')
+    packet = wire.write-u32(packet, 1)
+    packet = wire.write-string(packet, prompt)
+    packet.push(1)
+    out = packet
+}
+
+info-response-payload = (answers []str) (out ?[]byte) {
+    out = err('auth: too many keyboard-interactive answers')
+    answers.len() > 32 -> return
+    size = 8
+    i <- answers: {
+        i.len() > limits.MAX-STRING -> {
+            out = err('auth: keyboard-interactive answer too large')
+            return
+        }
+        size = limits.add-i64(size, limits.add-i64(i.len(), 4))
+    }
+    packet []byte = with-cap(size)
+    packet.push(MSG-INFO-RESPONSE)
+    packet = wire.write-u32(packet, answers.len() & 4294967295)
+    i <- answers: {
+        packet = wire.write-string(packet, i)
+    }
+    out = packet
+}
+
+failure-payload = (methods []str, partial bool) (out ?[]byte) {
+    out = err('auth: method list too large')
+    joined = methods.join(',')
+    joined.len() > limits.MAX-NAME-LIST -> return
+    packet []byte = with-cap(limits.add-i64(joined.len(), 8))
+    packet.push(MSG-USERAUTH-FAILURE)
+    packet = wire.write-string(packet, joined)
+    partial -> packet.push(1)
+    ! partial -> packet.push(0)
+    out = packet
+}
+
+success-payload = () (out []byte) {
+    out = with-cap(1)
+    out.push(MSG-USERAUTH-SUCCESS)
+}
+
+pk-ok-payload = (algorithm str, blob []byte) (out []byte) {
+    out = with-cap(limits.add-i64(algorithm.len(), blob.len()))
+    out.push(MSG-USERAUTH-PK-OK)
+    out = wire.write-string(out, algorithm)
+    out = wire.write-bytes(out, blob)
+}
+
+parse-failure = (payload []byte) (out ?[]str, partial bool) {
+    out = err('auth: malformed USERAUTH_FAILURE')
+    partial = false
+    payload.len() < 2 -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-USERAUTH-FAILURE -> return
+    methods-opt, pos = wire.read-string(payload, 1, limits.MAX-NAME-LIST)
+    methods = methods-opt: {
+        ok -> it
+
+        -> return
+    }
+    methods.starts-with(',') || methods.ends-with(',') || methods.contains(',,') -> return
+    flag = payload[pos]: {
+        ok -> it
+
+        -> return
+    }
+    flag > 1 -> return
+    pos = limits.add-i64(pos, 1)
+    pos != payload.len() -> return
+    methods.len() == 0 -> out = []
+    methods.len() > 0 -> out = methods.split(',')
+    partial = flag == 1
+}
+
+request {
+    username str
+    service str
+    method str
+}
+
+parse-request-head = (payload []byte) (out ?request, pos i64) {
+    out = err('auth: malformed USERAUTH_REQUEST')
+    pos = 0
+    payload.len() < 2 -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-USERAUTH-REQUEST -> return
+    pos = 1
+    username-opt, pos = wire.read-string(payload, pos, limits.MAX-STRING)
+    req request
+    req.username = username-opt: {
+        ok -> it
+
+        -> return
+    }
+    service-opt, pos = wire.read-string(payload, pos, 64)
+    req.service = service-opt: {
+        ok -> it
+
+        -> return
+    }
+    method-opt, pos = wire.read-string(payload, pos, 64)
+    req.method = method-opt: {
+        ok -> it
+
+        -> return
+    }
+    req.username.len() == 0 || req.service != 'ssh-connection' || req.method.len() == 0 -> return
+    out = req
+}
+
+key-authorized = (authorized str, blob []byte, algorithm str) (yes bool) {
+    yes = false
+    lines = authorized.lines()
+    i <- lines: {
+        parsed-opt = keys.parse-authorized-key(i)
+        parsed = parsed-opt: {
+            ok -> it
+
+            -> continue
+        }
+        parsed.algorithm == algorithm && crypto.constant-time-eq(parsed.blob, blob) -> yes = true
+    }
+}
+
+signature-algorithm-allowed = (key-algorithm str, signature-algorithm str) (yes bool) {
+    yes = false
+    key-algorithm == 'ssh-ed25519' && signature-algorithm == 'ssh-ed25519' -> yes = true
+    key-algorithm == 'ecdsa-sha2-nistp256' && signature-algorithm == 'ecdsa-sha2-nistp256' -> yes = true
+    key-algorithm == 'ssh-rsa' && (signature-algorithm == 'rsa-sha2-256' || signature-algorithm == 'rsa-sha2-512') -> yes = true
+}
+
+send-failure = (state transport, policy user-policy) (out transport) {
+    out = state
+    methods = policy-methods(policy)
+    payload-opt = failure-payload(methods, false)
+    payload []byte = []
+    payload-opt: {
+        ok -> payload = it
+
+        -> {
+            out = transport.fail(out, 'auth: failure encoding failed')
+            return
+        }
+    }
+    out = transport.send-packet(out, payload)
+}
+
+server-publickey = (state transport, policy user-policy, req request, pos i64) (out transport, result i64) {
+    out = state
+    result = 0
+    has-method(policy-methods(policy), 'publickey') == false -> return
+    signed-opt = state.payload[pos]: {
+        ok -> it
+
+        -> {
+            out = transport.fail(out, 'auth: truncated publickey request')
+            result = -1
+            return
+        }
+    }
+    signed-opt > 1 -> {
+        out = transport.fail(out, 'auth: invalid publickey boolean')
+        result = -1
+        return
+    }
+    pos = limits.add-i64(pos, 1)
+    algorithm-opt, pos = wire.read-string(state.payload, pos, 64)
+    algorithm = algorithm-opt: {
+        ok -> it
+
+        -> {
+            out = transport.fail(out, 'auth: malformed publickey algorithm')
+            result = -1
+            return
+        }
+    }
+    blob-opt, blob-pos = wire.read-bytes(state.payload, pos, limits.MAX-STRING)
+    pos = blob-pos
+    blob = blob-opt: {
+        ok -> it
+
+        -> {
+            out = transport.fail(out, 'auth: malformed publickey blob')
+            result = -1
+            return
+        }
+    }
+    key-authorized(policy.authorized-keys, blob, algorithm) == false -> return
+    ! signed-opt -> {
+        pos == state.payload.len() -> {
+            ok-payload = pk-ok-payload(algorithm, blob)
+            out = transport.send-packet(out, ok-payload)
+            out.status == 0 -> result = 2
+        }
+        return
+    }
+    signature-opt, signature-pos = wire.read-bytes(state.payload, pos, limits.MAX-MPINT)
+    pos = signature-pos
+    signature = signature-opt: {
+        ok -> it
+
+        -> {
+            out = transport.fail(out, 'auth: malformed publickey signature')
+            result = -1
+            return
+        }
+    }
+    pos != state.payload.len() -> return
+    sig-algorithm-opt, sig-pos = wire.read-string(signature, 0, 64)
+    sig-algorithm = sig-algorithm-opt: {
+        ok -> it
+
+        -> return
+    }
+    signature-algorithm-allowed(algorithm, sig-algorithm) == false -> return
+    public-opt = keys.decode-public(blob)
+    public keys.public-key
+    public-opt: {
+        ok -> public = it
+
+        -> return
+    }
+    signed = signed-data(state.session-id, req.username, req.service, algorithm, blob)
+    keys.verify-signature(public, signed, signature) -> result = 1
+    crypto.wipe(signed)
+}
+
+server-password = (policy user-policy, payload []byte, pos i64) (result i64) {
+    result = 0
+    has-method(policy-methods(policy), 'password') == false -> return
+    change-opt = payload[pos]: {
+        ok -> it
+
+        -> return
+    }
+    change-opt != 0 -> return
+    pos = limits.add-i64(pos, 1)
+    password-opt, after = wire.read-string(payload, pos, limits.MAX-STRING)
+    password = password-opt: {
+        ok -> it
+
+        -> return
+    }
+    after != payload.len() -> return
+    crypto.constant-time-eq(password.to-bytes(), policy.password.to-bytes()) -> result = 1
+}
+
+verify-kbd-response = (policy user-policy, payload []byte) (result i64) {
+    result = 0
+    payload.len() < 2 -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-INFO-RESPONSE -> return
+    count-opt, pos = wire.read-u32(payload, 1)
+    count = count-opt: {
+        ok -> it
+
+        -> return
+    }
+    count != 1 -> return
+    answer-opt, pos = wire.read-string(payload, pos, limits.MAX-STRING)
+    answer = answer-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != payload.len() -> return
+    crypto.constant-time-eq(answer.to-bytes(), policy.kbd-answer.to-bytes()) -> result = 1
+}
+
+server-kbd = (state transport, policy user-policy, req request, pos i64) (out transport, result i64) {
+    out = state
+    result = 0
+    has-method(policy-methods(policy), 'keyboard-interactive') == false -> return
+    language-opt, pos = wire.read-string(state.payload, pos, 256)
+    language = language-opt: {
+        ok -> it
+
+        -> {
+            out = transport.fail(out, 'auth: malformed keyboard-interactive language')
+            result = -1
+            return
+        }
+    }
+    submethods-opt, pos = wire.read-string(state.payload, pos, 1024)
+    submethods = submethods-opt: {
+        ok -> it
+
+        -> {
+            out = transport.fail(out, 'auth: malformed keyboard-interactive methods')
+            result = -1
+            return
+        }
+    }
+    pos != state.payload.len() -> return
+    prompt-opt = info-request-payload(req.username, 'nossh authentication', policy.kbd-prompt)
+    prompt []byte = []
+    prompt-opt: {
+        ok -> prompt = it
+
+        -> {
+            out = transport.fail(out, 'auth: prompt encoding failed')
+            result = -1
+            return
+        }
+    }
+    out = transport.send-packet(out, prompt)
+    out.status != 0 -> {
+        result = -1
+        return
+    }
+    out = transport.recv-packet(out)
+    out.status != 0 -> {
+        result = -1
+        return
+    }
+    transport.message-type(out) != MSG-INFO-RESPONSE -> return
+    result = verify-kbd-response(policy, out.payload)
+    _ = language
+    _ = submethods
+}
+
+server-handle = (state transport, policies []user-policy) (out transport, info auth-result) {
+    out = state
+    info.username = ''
+    info.authenticated = false
+    info.methods = []
+    state.status != 0 -> return
+    transport.message-type(state) != MSG-USERAUTH-REQUEST -> {
+        out, info = fail(state, 'auth: expected USERAUTH_REQUEST')
+        return
+    }
+    request-opt, pos = parse-request-head(state.payload)
+    req request
+    request-opt: {
+        ok -> req = it
+
+        -> {
+            out, info = fail(state, 'auth: malformed USERAUTH_REQUEST')
+            return
+        }
+    }
+    policy, found = find-policy(policies, req.username)
+    ! found -> policy.methods = []
+    info.username = req.username
+    info.methods = policy-methods(policy)
+    result = 0
+    req.method == 'none' && policy.allow-none -> result = 1
+    req.method == 'password' -> {
+        result = server-password(policy, state.payload, pos)
+        result < 0 -> {
+            out, info = fail(state, 'auth: malformed password request')
+            return
+        }
+    }
+    req.method == 'publickey' -> {
+        state, result = server-publickey(state, policy, req, pos)
+        result < 0 -> {
+            out, info = fail(state, 'auth: malformed publickey request')
+            return
+        }
+    }
+    req.method == 'keyboard-interactive' -> {
+        state, result = server-kbd(state, policy, req, pos)
+        result < 0 -> {
+            out, info = fail(state, 'auth: malformed keyboard-interactive request')
+            return
+        }
+    }
+    out = state
+    result == 1 -> {
+        payload = success-payload()
+        out = transport.send-packet(state, payload)
+        info.authenticated = out.status == 0
+        return
+    }
+    result == 2 -> return
+    out = send-failure(state, policy)
+    out.status == 0 -> time.sleep-ms(100)
+}
+
+server-authenticate = (state transport, policies []user-policy) (out transport, info auth-result) {
+    out = state
+    info.username = ''
+    info.authenticated = false
+    info.methods = []
+    attempts = 0
+    (attempts < limits.MAX-AUTH-ATTEMPTS) {
+        out = transport.recv-packet(out)
+        out.status != 0 -> return
+        out, info = server-handle(out, policies)
+        info.authenticated -> return
+        out.status != 0 -> return
+        attempts = limits.add-i64(attempts, 1)
+    }
+    out = transport.send-disconnect(out, 6, 'too many authentication failures')
+    out.status == 0 -> out = transport.fail(out, 'auth: too many authentication failures')
+}
+
+client-service-request = (state transport) (out transport, methods []str, known bool) {
+    out = state
+    methods = []
+    known = false
+    out.status != 0 -> return
+    packet []byte = with-cap(16)
+    packet.push(transport.MSG-SERVICE-REQUEST)
+    packet = wire.write-string(packet, 'ssh-userauth')
+    out = transport.send-packet(out, packet)
+    out.status != 0 -> return
+    (out.status == 0) {
+        out = transport.recv-packet(out)
+        out.status != 0 -> return
+        transport.message-type(out) == transport.MSG-SERVICE-ACCEPT -> {
+            service-opt, pos = wire.read-string(out.payload, 1, 64)
+            service = service-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed SERVICE_ACCEPT')
+                    return
+                }
+            }
+            service == 'ssh-userauth' && pos == out.payload.len() -> {
+                out.status = 0
+                return
+            }
+            out = transport.fail(out, 'auth: unexpected service')
+            return
+        }
+        transport.message-type(out) == MSG-USERAUTH-FAILURE -> {
+            failure-opt, partial = parse-failure(out.payload)
+            failure []str = []
+            failure-opt: {
+                ok -> failure = it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed service failure')
+                    return
+                }
+            }
+            methods = failure
+            known = true
+            out.status = 0
+            return
+        }
+        transport.message-type(out) == transport.MSG-EXT-INFO -> {
+            out = transport.accept-ext-info(out)
+            continue
+        }
+        out = transport.fail(out, 'auth: expected SERVICE_ACCEPT')
+        return
+    }
+}
+
+client-await = (state transport, expected i64) (out transport, result i64, methods []str) {
+    out = state
+    result = 0
+    methods = []
+    (out.status == 0) {
+        out = transport.recv-packet(out)
+        out.status != 0 -> {
+            result = -1
+            return
+        }
+        message = transport.message-type(out)
+        message == MSG-USERAUTH-SUCCESS -> {
+            out.payload.len() == 1 -> result = 1
+            result == 0 -> out = transport.fail(out, 'auth: malformed USERAUTH_SUCCESS')
+            return
+        }
+        message == MSG-USERAUTH-FAILURE -> {
+            failure-opt, partial = parse-failure(out.payload)
+            failure []str = []
+            failure-opt: {
+                ok -> failure = it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed USERAUTH_FAILURE')
+                    result = -1
+                    return
+                }
+            }
+            _ = partial
+            methods = failure
+            result = 0
+            return
+        }
+        message == MSG-USERAUTH-BANNER -> {
+            text-opt, pos = wire.read-string(out.payload, 1, limits.MAX-STRING)
+            text = text-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed USERAUTH_BANNER')
+                    result = -1
+                    return
+                }
+            }
+            pos == out.payload.len() -> continue
+            pos != out.payload.len() -> {
+                out = transport.fail(out, 'auth: malformed USERAUTH_BANNER')
+                result = -1
+                return
+            }
+        }
+        out = transport.fail(out, 'auth: unexpected authentication response')
+        result = -1
+        return
+    }
+}
+
+client-none = (state transport, username str) (out transport, result i64, methods []str) {
+    out = state
+    result = 0
+    methods = []
+    packet = request-none-payload(username)
+    out = transport.send-packet(out, packet)
+    out.status != 0 -> {
+        result = -1
+        return
+    }
+    out, result, methods = client-await(out, MSG-USERAUTH-SUCCESS)
+}
+
+client-password = (state transport, username str, password str) (out transport, result i64, methods []str) {
+    out = state
+    result = 0
+    methods = []
+    packet-opt = request-password-payload(username, password)
+    packet []byte = []
+    packet-opt: {
+        ok -> packet = it
+
+        -> {
+            out = transport.fail(out, 'auth: password request encoding failed')
+            result = -1
+            return
+        }
+    }
+    out = transport.send-packet(out, packet)
+    out.status != 0 -> {
+        result = -1
+        return
+    }
+    out, result, methods = client-await(out, MSG-USERAUTH-SUCCESS)
+}
+
+client-key-algorithm = (key keys.private-key) (out str) {
+    out = key.algorithm
+}
+
+client-signature-algorithm = (key keys.private-key) (out str) {
+    out = key.algorithm
+    key.algorithm == 'ssh-rsa' -> out = 'rsa-sha2-512'
+}
+
+client-publickey = (state transport, username str, key keys.private-key) (out transport, result i64, methods []str) {
+    out = state
+    result = 0
+    methods = []
+    key.public-blob.len() == 0 -> {
+        out = transport.fail(out, 'auth: no public key')
+        result = -1
+        return
+    }
+    algorithm = client-key-algorithm(key)
+    signature-algorithm = client-signature-algorithm(key)
+    probe-opt = request-publickey-payload(username, algorithm, key.public-blob, [])
+    probe []byte = []
+    probe-opt: {
+        ok -> probe = it
+
+        -> {
+            out = transport.fail(out, 'auth: publickey probe encoding failed')
+            result = -1
+            return
+        }
+    }
+    out = transport.send-packet(out, probe)
+    out.status != 0 -> {
+        result = -1
+        return
+    }
+    probe-allowed = false
+    (out.status == 0) -> {
+        out = transport.recv-packet(out)
+        out.status != 0 -> {
+            result = -1
+            return
+        }
+        message = transport.message-type(out)
+        message == MSG-USERAUTH-PK-OK -> {
+            alg-opt, pos = wire.read-string(out.payload, 1, 64)
+            alg = alg-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed PK_OK')
+                    result = -1
+                    return
+                }
+            }
+            blob-opt, blob-pos = wire.read-bytes(out.payload, pos, limits.MAX-STRING)
+            pos = blob-pos
+            blob = blob-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed PK_OK')
+                    result = -1
+                    return
+                }
+            }
+            alg == algorithm && crypto.constant-time-eq(blob, key.public-blob) && pos == out.payload.len() -> probe-allowed = true
+        }
+        message == MSG-USERAUTH-FAILURE -> {
+            failure-opt, partial = parse-failure(out.payload)
+            failure []str = []
+            failure-opt: {
+                ok -> failure = it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed publickey failure')
+                    result = -1
+                    return
+                }
+            }
+            _ = partial
+            methods = failure
+            return
+        }
+        message != MSG-USERAUTH-PK-OK && message != MSG-USERAUTH-FAILURE -> {
+            out = transport.fail(out, 'auth: unexpected publickey probe response')
+            result = -1
+        }
+    }
+    ! probe-allowed || out.status != 0 -> return
+    signed = signed-data(out.session-id, username, 'ssh-connection', algorithm, key.public-blob)
+    signature-opt = keys.sign-message-algorithm(key, signed, signature-algorithm)
+    crypto.wipe(signed)
+    signature []byte = []
+    signature-opt: {
+        ok -> signature = it
+
+        -> {
+            out = transport.fail(out, 'auth: publickey signing failed')
+            result = -1
+            return
+        }
+    }
+    request-opt = request-publickey-payload(username, algorithm, key.public-blob, signature)
+    request []byte = []
+    request-opt: {
+        ok -> request = it
+
+        -> {
+            out = transport.fail(out, 'auth: signed publickey encoding failed')
+            result = -1
+            return
+        }
+    }
+    out = transport.send-packet(out, request)
+    out.status != 0 -> {
+        result = -1
+        return
+    }
+    out, result, methods = client-await(out, MSG-USERAUTH-SUCCESS)
+}
+
+client-kbd = (state transport, username str, answers []str) (out transport, result i64, methods []str) {
+    out = state
+    result = 0
+    methods = []
+    request-opt = request-kbd-payload(username, '', '')
+    request []byte = []
+    request-opt: {
+        ok -> request = it
+
+        -> {
+            out = transport.fail(out, 'auth: keyboard-interactive encoding failed')
+            result = -1
+            return
+        }
+    }
+    out = transport.send-packet(out, request)
+    out.status != 0 -> {
+        result = -1
+        return
+    }
+    (out.status == 0) -> {
+        out = transport.recv-packet(out)
+        out.status != 0 -> {
+            result = -1
+            return
+        }
+        message = transport.message-type(out)
+        message == MSG-INFO-REQUEST -> {
+            name-opt, pos = wire.read-string(out.payload, 1, 256)
+            name = name-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed INFO_REQUEST')
+                    result = -1
+                    return
+                }
+            }
+            instruction-opt, pos = wire.read-string(out.payload, pos, 4096)
+            instruction = instruction-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed INFO_REQUEST')
+                    result = -1
+                    return
+                }
+            }
+            language-opt, pos = wire.read-string(out.payload, pos, 256)
+            language = language-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed INFO_REQUEST')
+                    result = -1
+                    return
+                }
+            }
+            count-opt, pos = wire.read-u32(out.payload, pos)
+            count = count-opt: {
+                ok -> it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed INFO_REQUEST')
+                    result = -1
+                    return
+                }
+            }
+            count > 32 || count > answers.len() -> {
+                out = transport.fail(out, 'auth: missing keyboard-interactive answers')
+                result = -1
+                return
+            }
+            i <- [0..count): {
+                prompt-opt, pos = wire.read-string(out.payload, pos, 1024)
+                prompt = prompt-opt: {
+                    ok -> it
+
+                    -> {
+                        out = transport.fail(out, 'auth: malformed INFO_REQUEST prompt')
+                        result = -1
+                        return
+                    }
+                }
+                echo-opt = out.payload[pos]: {
+                    ok -> it
+
+                    -> {
+                        out = transport.fail(out, 'auth: malformed INFO_REQUEST echo')
+                        result = -1
+                        return
+                    }
+                }
+                echo-opt > 1 -> {
+                    out = transport.fail(out, 'auth: malformed INFO_REQUEST echo')
+                    result = -1
+                    return
+                }
+                pos = limits.add-i64(pos, 1)
+                _ = prompt
+                _ = echo-opt
+            }
+            pos != out.payload.len() -> {
+                out = transport.fail(out, 'auth: trailing INFO_REQUEST data')
+                result = -1
+                return
+            }
+            selected []str = with-cap(count)
+            i <- [0..count): {
+                value = answers[i]: {
+                    ok -> selected.push(it)
+
+                    -> {
+                        out = transport.fail(out, 'auth: missing keyboard-interactive answer')
+                        result = -1
+                        return
+                    }
+                }
+            }
+            response-opt = info-response-payload(selected)
+            response []byte = []
+            response-opt: {
+                ok -> response = it
+
+                -> {
+                    out = transport.fail(out, 'auth: INFO_RESPONSE encoding failed')
+                    result = -1
+                    return
+                }
+            }
+            out = transport.send-packet(out, response)
+            out.status == 0 -> out, result, methods = client-await(out, MSG-USERAUTH-SUCCESS)
+            out.status != 0 -> result = -1
+            _ = name
+            _ = instruction
+            _ = language
+            return
+        }
+        message == MSG-USERAUTH-FAILURE -> {
+            failure-opt, partial = parse-failure(out.payload)
+            failure []str = []
+            failure-opt: {
+                ok -> failure = it
+
+                -> {
+                    out = transport.fail(out, 'auth: malformed keyboard-interactive failure')
+                    result = -1
+                    return
+                }
+            }
+            _ = partial
+            methods = failure
+            return
+        }
+        out = transport.fail(out, 'auth: unexpected keyboard-interactive response')
+        result = -1
+    }
+}
+
+client-authenticate = (state transport, username str, password str, key keys.private-key, methods []str, kbd-answers []str) (out transport, info auth-result) {
+    out = state
+    info.username = username
+    info.authenticated = false
+    info.methods = []
+    username.len() == 0 || username.len() > limits.MAX-STRING -> {
+        out, info = fail(state, 'auth: invalid username')
+        return
+    }
+    service-state, offered, known-methods = client-service-request(state)
+    out = service-state
+    info.methods = offered
+    out.status != 0 -> return
+    ! known-methods || has-method(info.methods, 'none') -> {
+        next-state, result, next-methods = client-none(out, username)
+        out = next-state
+        result > 0 -> {
+            info.authenticated = true
+            return
+        }
+        result < 0 -> return
+        info.methods = next-methods
+        known-methods = true
+    }
+    chosen = methods
+    chosen.len() == 0 -> chosen = [
+        'publickey',
+        'keyboard-interactive',
+        'password',
+    ]
+    i <- [0..chosen.len()): {
+        info.authenticated -> return
+        method-opt = chosen[i]
+        method = method-opt: {
+            ok -> it
+
+            -> continue
+        }
+        known-methods && has-method(info.methods, method) == false -> continue
+        result = 0
+        next-methods []str = []
+        method == 'password' -> {
+            next-state, next-result, offered-methods = client-password(out, username, password)
+            out = next-state
+            result = next-result
+            next-methods = offered-methods
+        }
+        method == 'publickey' && key.public-blob.len() > 0 -> {
+            next-state, next-result, offered-methods = client-publickey(out, username, key)
+            out = next-state
+            result = next-result
+            next-methods = offered-methods
+        }
+        method == 'keyboard-interactive' -> {
+            next-state, next-result, offered-methods = client-kbd(out, username, kbd-answers)
+            out = next-state
+            result = next-result
+            next-methods = offered-methods
+        }
+        result > 0 -> info.authenticated = true
+        result < 0 -> return
+        result == 0 -> {
+            info.methods = next-methods
+            known-methods = true
+        }
+    }
+    ! info.authenticated && out.status == 0 -> out = transport.fail(out, 'auth: no authentication method succeeded')
+}

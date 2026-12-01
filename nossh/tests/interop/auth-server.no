@@ -1,0 +1,168 @@
+# nossh/src/ssh/auth
+# nossh/src/ssh/crypto
+# nossh/src/ssh/kex
+# nossh/src/ssh/keys
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+# nossh/src/ssh/wire
+
+arg-value = (index i64) (out str) {
+    out = ''
+    value-opt = os.arg(index)
+    value = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = value
+}
+
+main-fn = () {
+    port-text = arg-value(1)
+    key-path = arg-value(2)
+    authorized-path = arg-value(3)
+    username = arg-value(4)
+    mode = arg-value(5)
+    port-opt = port-text.to-i64()
+    port = 0
+    port-opt: {
+        ok -> port = it
+
+        -> {
+            print('AUTH-SERVER-FAILED port')
+            os.exit(1)
+        }
+    }
+    raw = fs.read-file(key-path)
+    text-opt = raw.to-str()
+    text = text-opt: {
+        ok -> it
+
+        -> {
+            print('AUTH-SERVER-FAILED key-read')
+            os.exit(1)
+        }
+    }
+    host-opt = keys.parse-private-key(text, '')
+    host keys.private-key
+    host-opt: {
+        ok -> host = it
+
+        -> {
+            print('AUTH-SERVER-FAILED key-parse')
+            os.exit(1)
+        }
+    }
+    authorized-raw = fs.read-file(authorized-path)
+    authorized-opt = authorized-raw.to-str()
+    authorized = authorized-opt: {
+        ok -> it
+
+        -> {
+            print('AUTH-SERVER-FAILED authorized-keys')
+            host.leave()
+            os.exit(1)
+        }
+    }
+    listen-opt = net.listen-on('127.0.0.1', port)
+    listener net.listener
+    listen-opt: {
+        ok -> listener = it
+
+        -> {
+            print('AUTH-SERVER-FAILED listen')
+            host.leave()
+            os.exit(1)
+        }
+    }
+    accept-opt = listener.accept-with-timeout(15000)
+    connection net.conn
+    accept-opt: {
+        ok -> connection = it
+
+        -> {
+            print('AUTH-SERVER-FAILED accept')
+            listener.close()
+            host.leave()
+            os.exit(1)
+        }
+    }
+    listener.close()
+    fd = connection.fd-of()
+    posix.set-nonblock(fd)
+    state = transport.init(fd, false)
+    state = kex.server-handshake(state, host)
+    state.status != 0 -> {
+        print('AUTH-SERVER-FAILED ' - state.last-error)
+        state.leave()
+        host.leave()
+        os.exit(1)
+    }
+    policies []user-policy = [auth.user-policy{
+        username: username
+        methods: [
+            'publickey',
+        ]
+        password: ''
+        authorized-keys: authorized
+        allow-none: false
+        allow-shell: true
+        allow-exec: true
+        allow-sftp: true
+        allow-forward: false
+        sftp-root: ''
+        kbd-prompt: ''
+        kbd-answer: ''
+    }]
+    state = transport.recv-packet(state)
+    state.status == 0 && transport.message-type(state) == transport.MSG-SERVICE-REQUEST -> {
+        service-opt, service-pos = wire.read-string(state.payload, 1, 64)
+        service = service-opt: {
+            ok -> it
+
+            -> ''
+        }
+        service == 'ssh-userauth' && service-pos == state.payload.len() -> {
+            accept []byte = with-cap(16)
+            accept.push(transport.MSG-SERVICE-ACCEPT)
+            accept = wire.write-string(accept, 'ssh-userauth')
+            state = transport.send-packet(state, accept)
+        }
+    }
+    state.status != 0 -> {
+        print('AUTH-SERVER-FAILED service ' - state.last-error)
+        state.leave()
+        host.leave()
+        os.exit(1)
+    }
+    state, info = auth.server-authenticate(state, policies)
+    state.status != 0 || info.authenticated == false -> {
+        print('AUTH-SERVER-FAILED ' - state.last-error)
+        state.leave()
+        host.leave()
+        os.exit(1)
+    }
+    print('AUTH-SERVER-OK ' - state.cipher-in - ' ' - state.cipher-out)
+    mode == 'rekey' -> {
+        session-id = transport.own-bytes(state.session-id)
+        state = kex.server-rekey(state, host)
+        state.status != 0 -> {
+            print('AUTH-SERVER-REKEY-FAILED ' - state.last-error)
+            state.leave()
+            host.leave()
+            os.exit(1)
+        }
+        crypto.constant-time-eq(session-id, state.session-id) == false -> {
+            print('AUTH-SERVER-REKEY-FAILED session-id')
+            state.leave()
+            host.leave()
+            os.exit(1)
+        }
+        print('AUTH-SERVER-REKEY-OK ' - state.cipher-in - ' ' - state.cipher-out)
+    }
+    state = transport.send-disconnect(state, 11, 'nossh authentication gate complete')
+    state.leave()
+    host.leave()
+}
+
+main-fn()

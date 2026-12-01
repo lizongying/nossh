@@ -1,5 +1,6 @@
 ; Export declarations
 @ nossh/src/ssh/algorithms
+@ nossh/src/ssh/auth
 @ nossh/src/ssh/blowfish
 @ nossh/src/ssh/buffer
 @ nossh/src/ssh/crypto

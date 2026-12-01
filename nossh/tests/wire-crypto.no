@@ -127,8 +127,22 @@ main-fn = () {
         -> pass = 0
     }
     nonce-bytes = crypto.fixed12-to-bytes(nonce)
-    nonce-bytes.to-hex-lower() == '00010203050705030d0f0d03' -> pass = pass
-    nonce-bytes.to-hex-lower() != '00010203050705030d0f0d03' -> pass = 0
+    nonce-bytes.to-hex-lower() == '000102030507090b0d0f1113' -> pass = pass
+    nonce-bytes.to-hex-lower() != '000102030507090b0d0f1113' -> pass = 0
+    carry-iv = '00010203040506070809ffff'.from-hex(): {
+        ok -> it
+
+        -> []
+    }
+    carry-nonce-opt = crypto.gcm-nonce(carry-iv, 1)
+    carry-nonce [12]byte
+    carry-nonce-opt: {
+        ok -> carry-nonce = it
+
+        -> pass = 0
+    }
+    crypto.fixed12-to-bytes(carry-nonce).to-hex-lower() == '0001020304050607080a0000' -> pass = pass
+    crypto.fixed12-to-bytes(carry-nonce).to-hex-lower() != '0001020304050607080a0000' -> pass = 0
 
     nist-key = '2b7e151628aed2a6abf7158809cf4f3c'.from-hex(): {
         ok -> it

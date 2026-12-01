@@ -77,6 +77,15 @@ main-fn = () {
 
         nil -> pass = pass
     }
+    zero64 = repeat-byte(0, 64)
+    gcm-sealed64-opt = crypto.gcm-seal(gcm-key, gcm-iv, empty, zero64)
+    gcm-sealed64 = gcm-sealed64-opt: {
+        ok -> it
+
+        -> []
+    }
+    gcm-sealed64.to-hex-lower() == '0388dace60b6a392f328c2b971b2fe78f795aaab494b5923f7fd89ff948bc1e0200211214e7394da2089b6acd093abe0c94da219118e297d7b7ebcbcc9c388f2a25c524b069089f1674445d64e18c4f5' -> pass = pass
+    gcm-sealed64.to-hex-lower() != '0388dace60b6a392f328c2b971b2fe78f795aaab494b5923f7fd89ff948bc1e0200211214e7394da2089b6acd093abe0c94da219118e297d7b7ebcbcc9c388f2a25c524b069089f1674445d64e18c4f5' -> pass = 0
 
     hkdf-salt = hex('000102030405060708090a0b0c')
     hkdf-ikm = repeat-byte(11, 22)

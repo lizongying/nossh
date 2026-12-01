@@ -345,7 +345,7 @@ accept-init = (state transport, client bool) (out transport, remote-init []byte,
     out = state
     remote-init = []
     transport.message-type(out) != transport.MSG-KEXINIT -> {
-        out = transport.fail(out, 'kex: expected KEXINIT')
+        out = transport.fail(out, 'kex: expected KEXINIT, got ' - transport.message-type(out))
         return
     }
     remote-init = transport.own-bytes(out.payload)
@@ -375,6 +375,7 @@ accept-init = (state transport, client bool) (out transport, remote-init []byte,
         }
     }
     out = transport.begin-kex(out, selected.strict)
+    print('KEX-DEBUG-REMOTE ' - offer.kex - ' STRICT ' - selected.strict)
 }
 
 exchange-init = (state transport, client bool, initiate bool) (out transport, local-init []byte, remote-init []byte, selected transport.negotiated) {

@@ -1,0 +1,407 @@
+# nossh/src/ssh/auth
+# nossh/src/ssh/crypto
+# nossh/src/ssh/keys
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+# nossh/src/ssh/wire
+
+main-fn = () {
+    pass = 1
+    session-id []byte = with-len(32)
+    session-id.fill(7)
+    key-opt = keys.generate-ed25519()
+    key keys.private-key
+    key-opt: {
+        ok -> key = it
+
+        -> {
+            print('AUTH-FAILED keygen')
+            os.exit(1)
+        }
+    }
+    public-opt = keys.decode-public(key.public-blob)
+    public keys.public-key
+    public-opt: {
+        ok -> public = it
+
+        -> {
+            print('AUTH-FAILED public-key')
+            os.exit(1)
+        }
+    }
+    authorized = keys.authorized-key-line(public, 'unit')
+    policies []user-policy = [auth.user-policy{
+        username: 'alice'
+        methods: [
+            'password',
+            'publickey',
+            'keyboard-interactive',
+        ]
+        password: 'correct horse'
+        authorized-keys: authorized
+        allow-none: false
+        allow-shell: true
+        allow-exec: true
+        allow-sftp: true
+        allow-forward: false
+        sftp-root: ''
+        kbd-prompt: 'Password:'
+        kbd-answer: 'battery staple'
+    }]
+
+    policy, found = auth.find-policy(policies, 'alice')
+    found -> pass = pass
+    ! found -> pass = 0
+    auth.has-method(auth.policy-methods(policy), 'password') -> pass = pass
+    auth.has-method(auth.policy-methods(policy), 'password') == false -> pass = 0
+    auth.has-method(auth.policy-methods(policy), 'publickey') -> pass = pass
+    auth.has-method(auth.policy-methods(policy), 'keyboard-interactive') -> pass = pass
+    unknown, unknown-found = auth.find-policy(policies, 'missing')
+    unknown-found -> pass = 0
+    unknown.username == 'missing' && unknown.methods.len() == 0 -> pass = pass
+
+    auth.key-authorized(authorized, key.public-blob, 'ssh-ed25519') -> pass = pass
+    auth.key-authorized(authorized, key.public-blob, 'ssh-ed25519') == false -> pass = 0
+    changed []byte = with-cap(key.public-blob.len())
+    changed.extend(key.public-blob)
+    changed[0]: {
+        ok -> it = 1
+
+        -> pass = 0
+    }
+    auth.key-authorized(authorized, changed, 'ssh-ed25519') == false -> pass = pass
+    auth.key-authorized(authorized, changed, 'ssh-ed25519') -> pass = 0
+
+    password-packet-opt = auth.request-password-payload('alice', 'correct horse')
+    password-packet []byte = []
+    password-packet-opt: {
+        ok -> password-packet = it
+
+        -> pass = 0
+    }
+    password-packet[0]: {
+        ok -> {
+            it.to-i64() == auth.MSG-USERAUTH-REQUEST -> pass = pass
+
+            it.to-i64() != auth.MSG-USERAUTH-REQUEST -> pass = 0
+        }
+
+        -> pass = 0
+    }
+    request-opt, request-pos = auth.parse-request-head(password-packet)
+    request auth.request
+    request-opt: {
+        ok -> request = it
+
+        -> pass = 0
+    }
+    request.username == 'alice' && request.service == 'ssh-connection' && request.method == 'password' -> pass = pass
+    request.username != 'alice' || request.method != 'password' -> pass = 0
+    auth.server-password(policy, password-packet, request-pos) == 1 -> pass = pass
+    auth.server-password(policy, password-packet, request-pos) != 1 -> pass = 0
+    bad-password-opt = auth.request-password-payload('alice', 'wrong')
+    bad-password []byte = []
+    bad-password-opt: {
+        ok -> bad-password = it
+
+        -> pass = 0
+    }
+    auth.server-password(policy, bad-password, request-pos) == 0 -> pass = pass
+    auth.server-password(policy, bad-password, request-pos) != 0 -> pass = 0
+    auth.parse-request-head([50]): {
+        ok -> pass = 0
+
+        -> _
+    }
+    auth.parse-failure([51]): {
+        ok -> pass = 0
+
+        -> _
+    }
+
+    fd-a, fd-b, pair-ok = posix.socket-pair()
+    pair-ok -> pass = pass
+    ! pair-ok -> pass = 0
+    pair-ok -> {
+        left = transport.init(fd-a.to-i32(), true)
+        right = transport.init(fd-b.to-i32(), false)
+        right.session-id = transport.own-bytes(session-id)
+        left.session-id = transport.own-bytes(session-id)
+        password-packet = auth.request-password-payload('alice', 'correct horse'): {
+            ok -> it
+
+            -> []
+        }
+        left = transport.send-packet(left, password-packet)
+        right = transport.recv-packet(right)
+        handled-state, handled = auth.server-handle(right, policies)
+        right = handled-state
+        handled.authenticated && handled.username == 'alice' -> pass = pass
+        ! handled.authenticated || handled.username != 'alice' -> pass = 0
+        left = transport.recv-packet(left)
+        transport.message-type(left) == auth.MSG-USERAUTH-SUCCESS -> pass = pass
+        transport.message-type(left) != auth.MSG-USERAUTH-SUCCESS -> pass = 0
+
+        algorithm = auth.client-key-algorithm(key)
+        probe = auth.request-publickey-payload('alice', algorithm, key.public-blob, []): {
+            ok -> it
+
+            -> []
+        }
+        left = transport.send-packet(left, probe)
+        right = transport.recv-packet(right)
+        probe-state, probe-result = auth.server-handle(right, policies)
+        right = probe-state
+        probe-result.authenticated == false && right.status == 0 -> pass = pass
+        probe-result.authenticated || right.status != 0 -> pass = 0
+        left = transport.recv-packet(left)
+        transport.message-type(left) == auth.MSG-USERAUTH-PK-OK -> pass = pass
+        transport.message-type(left) != auth.MSG-USERAUTH-PK-OK -> pass = 0
+
+        signed = auth.signed-data(left.session-id, 'alice', 'ssh-connection', algorithm, key.public-blob)
+        signature = keys.sign-message-algorithm(key, signed, algorithm): {
+            ok -> it
+
+            -> []
+        }
+        crypto.wipe(signed)
+        signed-request = auth.request-publickey-payload('alice', algorithm, key.public-blob, signature): {
+            ok -> it
+
+            -> []
+        }
+        left = transport.send-packet(left, signed-request)
+        right = transport.recv-packet(right)
+        signed-state, signed-result = auth.server-handle(right, policies)
+        right = signed-state
+        signed-result.authenticated -> pass = pass
+        ! signed-result.authenticated -> pass = 0
+        left = transport.recv-packet(left)
+        transport.message-type(left) == auth.MSG-USERAUTH-SUCCESS -> pass = pass
+        transport.message-type(left) != auth.MSG-USERAUTH-SUCCESS -> pass = 0
+
+        tampered []byte = with-cap(signed-request.len())
+        tampered.extend(signed-request)
+        tampered[limits.sub-i64(tampered.len(), 1)]: {
+            ok -> it = it ^ 1
+
+            -> pass = 0
+        }
+        left = transport.send-packet(left, tampered)
+        right = transport.recv-packet(right)
+        tampered-state, tampered-result = auth.server-handle(right, policies)
+        right = tampered-state
+        tampered-result.authenticated == false -> pass = pass
+        tampered-result.authenticated -> pass = 0
+        left = transport.recv-packet(left)
+        transport.message-type(left) == auth.MSG-USERAUTH-FAILURE -> pass = pass
+        transport.message-type(left) != auth.MSG-USERAUTH-FAILURE -> pass = 0
+        failure-opt, partial = auth.parse-failure(left.payload)
+        failure []str = []
+        failure-opt: {
+            ok -> failure = it
+
+            -> pass = 0
+        }
+        auth.has-method(failure, 'publickey') && ! partial -> pass = pass
+        auth.has-method(failure, 'publickey') == false || partial -> pass = 0
+        left.leave()
+        right.leave()
+    }
+
+    service-accept []byte = with-cap(16)
+    service-accept.push(transport.MSG-SERVICE-ACCEPT)
+    service-accept = wire.write-string(service-accept, 'ssh-userauth')
+
+    fd-c, fd-d, none-pair-ok = posix.socket-pair()
+    none-pair-ok -> pass = pass
+    ! none-pair-ok -> pass = 0
+    none-pair-ok -> {
+        none-left = transport.init(fd-c.to-i32(), true)
+        none-right = transport.init(fd-d.to-i32(), false)
+        none-right.session-id = transport.own-bytes(session-id)
+        none-right = transport.send-packet(none-right, service-accept)
+        none-right = transport.send-packet(none-right, auth.success-payload())
+        none-state, none-info = auth.client-authenticate(none-left, 'alice', '', key, [], [])
+        none-left = none-state
+        none-info.authenticated && none-info.username == 'alice' -> pass = pass
+        ! none-info.authenticated || none-info.username != 'alice' -> pass = 0
+        none-right = transport.recv-packet(none-right)
+        transport.message-type(none-right) == transport.MSG-SERVICE-REQUEST -> pass = pass
+        none-right = transport.recv-packet(none-right)
+        none-request-opt, none-request-pos = auth.parse-request-head(none-right.payload)
+        none-request auth.request
+        none-request-opt: {
+            ok -> none-request = it
+
+            -> pass = 0
+        }
+        none-request.method == 'none' && none-request-pos == none-right.payload.len() -> pass = pass
+        none-left.leave()
+        none-right.leave()
+    }
+
+    password-failure = auth.failure-payload([
+        'password',
+    ], false): {
+        ok -> it
+
+        -> []
+    }
+    fd-e, fd-f, password-pair-ok = posix.socket-pair()
+    password-pair-ok -> pass = pass
+    ! password-pair-ok -> pass = 0
+    password-pair-ok -> {
+        password-left = transport.init(fd-e.to-i32(), true)
+        password-right = transport.init(fd-f.to-i32(), false)
+        password-right.session-id = transport.own-bytes(session-id)
+        password-right = transport.send-packet(password-right, service-accept)
+        password-right = transport.send-packet(password-right, password-failure)
+        password-right = transport.send-packet(password-right, auth.success-payload())
+        password-state, password-info = auth.client-authenticate(password-left, 'alice', 'correct horse', key, [
+            'password',
+        ], [])
+        password-left = password-state
+        password-info.authenticated -> pass = pass
+        ! password-info.authenticated -> pass = 0
+        password-right = transport.recv-packet(password-right)
+        transport.message-type(password-right) == transport.MSG-SERVICE-REQUEST -> pass = pass
+        password-right = transport.recv-packet(password-right)
+        transport.message-type(password-right) == auth.MSG-USERAUTH-REQUEST -> pass = pass
+        password-right = transport.recv-packet(password-right)
+        password-client-request-opt, password-client-pos = auth.parse-request-head(password-right.payload)
+        password-client-request auth.request
+        password-client-request-opt: {
+            ok -> password-client-request = it
+
+            -> pass = 0
+        }
+        password-client-request.method == 'password' -> pass = pass
+        auth.server-password(policy, password-right.payload, password-client-pos) == 1 -> pass = pass
+        password-left.leave()
+        password-right.leave()
+    }
+
+    fd-g, fd-h, public-pair-ok = posix.socket-pair()
+    public-pair-ok -> pass = pass
+    ! public-pair-ok -> pass = 0
+    public-pair-ok -> {
+        public-left = transport.init(fd-g.to-i32(), true)
+        public-right = transport.init(fd-h.to-i32(), false)
+        public-left.session-id = transport.own-bytes(session-id)
+        public-right.session-id = transport.own-bytes(session-id)
+        public-ok-packet = auth.pk-ok-payload(algorithm, key.public-blob)
+        public-right = transport.send-packet(public-right, public-ok-packet)
+        public-right = transport.send-packet(public-right, auth.success-payload())
+        public-state, public-result, public-methods = auth.client-publickey(public-left, 'alice', key)
+        public-left = public-state
+        public-result == 1 && public-methods.len() == 0 -> pass = pass
+        public-result != 1 || public-methods.len() != 0 -> pass = 0
+        public-right = transport.recv-packet(public-right)
+        public-probe-opt, public-probe-pos = auth.parse-request-head(public-right.payload)
+        public-probe auth.request
+        public-probe-opt: {
+            ok -> public-probe = it
+
+            -> pass = 0
+        }
+        public-probe.method == 'publickey' && public-probe-pos < public-right.payload.len() -> pass = pass
+        public-right = transport.recv-packet(public-right)
+        public-signed-opt, public-signed-pos = auth.parse-request-head(public-right.payload)
+        public-signed auth.request
+        public-signed-opt: {
+            ok -> public-signed = it
+
+            -> pass = 0
+        }
+        public-signed.method == 'publickey' && public-signed-pos < public-right.payload.len() -> pass = pass
+        public-left.leave()
+        public-right.leave()
+    }
+
+    info-opt = auth.info-request-payload('alice', 'test', 'Password:')
+    info []byte = []
+    info-opt: {
+        ok -> info = it
+
+        -> pass = 0
+    }
+    info[0]: {
+        ok -> {
+            it.to-i64() == auth.MSG-INFO-REQUEST -> pass = pass
+
+            it.to-i64() != auth.MSG-INFO-REQUEST -> pass = 0
+        }
+
+        -> pass = 0
+    }
+    response-opt = auth.info-response-payload([
+        'battery staple',
+    ])
+    response []byte = []
+    response-opt: {
+        ok -> response = it
+
+        -> pass = 0
+    }
+    response[0]: {
+        ok -> {
+            it.to-i64() == auth.MSG-INFO-RESPONSE -> pass = pass
+
+            it.to-i64() != auth.MSG-INFO-RESPONSE -> pass = 0
+        }
+
+        -> pass = 0
+    }
+    auth.verify-kbd-response(policy, response) == 1 -> pass = pass
+    auth.verify-kbd-response(policy, response) != 1 -> pass = 0
+    wrong-response-opt = auth.info-response-payload([
+        'wrong',
+    ])
+    wrong-response []byte = []
+    wrong-response-opt: {
+        ok -> wrong-response = it
+
+        -> pass = 0
+    }
+    auth.verify-kbd-response(policy, wrong-response) == 0 -> pass = pass
+    auth.verify-kbd-response(policy, wrong-response) != 0 -> pass = 0
+
+    fd-i, fd-j, kbd-pair-ok = posix.socket-pair()
+    kbd-pair-ok -> pass = pass
+    ! kbd-pair-ok -> pass = 0
+    kbd-pair-ok -> {
+        kbd-left = transport.init(fd-i.to-i32(), true)
+        kbd-right = transport.init(fd-j.to-i32(), false)
+        kbd-right.session-id = transport.own-bytes(session-id)
+        kbd-right = transport.send-packet(kbd-right, info)
+        kbd-right = transport.send-packet(kbd-right, auth.success-payload())
+        kbd-state, kbd-result, kbd-methods = auth.client-kbd(kbd-left, 'alice', [
+            'battery staple',
+        ])
+        kbd-left = kbd-state
+        kbd-result == 1 && kbd-methods.len() == 0 -> pass = pass
+        kbd-result != 1 || kbd-methods.len() != 0 -> pass = 0
+        kbd-right = transport.recv-packet(kbd-right)
+        kbd-request-opt, kbd-request-pos = auth.parse-request-head(kbd-right.payload)
+        kbd-request auth.request
+        kbd-request-opt: {
+            ok -> kbd-request = it
+
+            -> pass = 0
+        }
+        kbd-request.method == 'keyboard-interactive' && kbd-request-pos == kbd-right.payload.len() -> pass = pass
+        kbd-right = transport.recv-packet(kbd-right)
+        transport.message-type(kbd-right) == auth.MSG-INFO-RESPONSE -> pass = pass
+        auth.verify-kbd-response(policy, kbd-right.payload) == 1 -> pass = pass
+        kbd-left.leave()
+        kbd-right.leave()
+    }
+
+    key.leave()
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()
