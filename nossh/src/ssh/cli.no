@@ -1,0 +1,1056 @@
+# nossh/src/ssh/client
+# nossh/src/ssh/config
+# nossh/src/ssh/forward
+# nossh/src/ssh/keys
+# nossh/src/ssh/known
+# nossh/src/ssh/limits
+# nossh/src/ssh/tty
+
+; Command line front end: ssh-compatible argument parsing, host-key policy,
+; identity/password authentication and session or forwarding execution.
+CLI-VERSION = 'nossh 0.2.0'
+CLI-PORT = 22
+CLI-PASSWORD-ATTEMPTS = 3
+CLI-EXIT-FAILURE = 255
+
+cli-options {
+    host str
+    user str
+    port i64
+    port-set bool
+    command str
+    identity-files []str
+    overrides []str
+    local-forwards []str
+    remote-forwards []str
+    dynamic-forwards []str
+    proxy-jump str
+    no-command bool
+    force-tty bool
+    disable-tty bool
+    no-stdin bool
+    subsystem str
+    verbose bool
+    quiet bool
+    print-help bool
+    print-version bool
+    error str
+}
+
+cli.usage = () (out str) {
+    out = 'usage: nossh [-46NnqTtVv] [-p port] [-l login_name] [-i identity_file]\n' - '             [-o option=value] [-J [user@]jumphost[:port]]\n' - '             [-L [bind:]port:host:hostport] [-R [bind:]port:host:hostport]\n' - '             [-D [bind:]port] [-s subsystem] [user@]hostname [command]\n'
+}
+
+cli.help = () (out str) {
+    out = cli.usage() - '\noptions:\n' - '  -p port       connect to this port\n' - '  -l user       login name\n' - '  -i file       identity (private key) file, repeatable\n' - '  -o key=value  ssh_config option, repeatable\n' - '  -J jump       connect via [user@]jumphost[:port]\n' - '  -L spec       local port forwarding ([bind:]port:host:hostport)\n' - '  -R spec       remote port forwarding ([bind:]port:host:hostport)\n' - '  -D spec       dynamic SOCKS5 forwarding ([bind:]port)\n' - '  -s name       request subsystem (e.g. sftp)\n' - '  -N            do not execute a remote command (forwarding only)\n' - '  -n            redirect stdin from /dev/null\n' - '  -T            disable pseudo-terminal allocation\n' - '  -t            force pseudo-terminal allocation\n' - '  -v            verbose diagnostics on stderr\n' - '  -q            quiet mode\n' - '  -V            show version and exit\n' - '  -h            show this help and exit\n'
+}
+
+cli.version = () (out str) {
+    out = CLI-VERSION
+}
+
+cli.options = () (out cli-options) {
+    out.host = ''
+    out.user = ''
+    out.port = CLI-PORT
+    out.port-set = false
+    out.command = ''
+    out.identity-files = []
+    out.overrides = []
+    out.local-forwards = []
+    out.remote-forwards = []
+    out.dynamic-forwards = []
+    out.proxy-jump = ''
+    out.no-command = false
+    out.force-tty = false
+    out.disable-tty = false
+    out.no-stdin = false
+    out.subsystem = ''
+    out.verbose = false
+    out.quiet = false
+    out.print-help = false
+    out.print-version = false
+    out.error = ''
+}
+
+cli.take-value = (args []str, index i64, flag str) (out ?str, next i64) {
+    out = err('cli: missing value for ' - flag)
+    next = limits.add-i64(index, 1)
+    next >= args.len() -> return
+    value-opt = args[next]: {
+        ok -> it
+
+        -> return
+    }
+    out = value-opt
+    next = limits.add-i64(next, 1)
+}
+
+; Splits `user@host` and bare hosts, keeping IPv6 literals in brackets intact.
+cli.split-host = (spec str) (out str, user str) {
+    out = ''
+    user = ''
+    spec.len() == 0 -> return
+    spec.starts-with('[') -> {
+        close = spec.index(']')
+        close < 0 -> {
+            out = spec
+            return
+        }
+        out = spec.slice(1, close)
+        return
+    }
+    at = spec.index('@')
+    at < 0 -> {
+        out = spec
+        return
+    }
+    user = spec.slice(0, at)
+    out = spec.slice(limits.add-i64(at, 1), spec.len())
+}
+
+jump-endpoint {
+    host str
+    user str
+    port i64
+    ok bool
+}
+
+; Parses one ProxyJump hop. Multiple comma-separated hops are rejected instead
+; of silently connecting to only the first one.
+cli.parse-endpoint = (spec str) (out jump-endpoint) {
+    out.host = ''
+    out.user = ''
+    out.port = 0
+    out.ok = false
+    text = spec.trim()
+    text.len() == 0 || text.contains(',') -> return
+    at = text.index('@')
+    rest = text
+    at >= 0 -> {
+        out.user = text.slice(0, at)
+        rest = text.slice(limits.add-i64(at, 1), text.len())
+    }
+    rest.len() == 0 -> return
+    rest.starts-with('[') -> {
+        close = rest.index(']')
+        close < 0 -> return
+        out.host = rest.slice(1, close)
+        tail = rest.slice(limits.add-i64(close, 1), rest.len())
+        tail.len() > 0 -> {
+            tail.starts-with(':') == false -> return
+            port-text = tail.slice(1, tail.len())
+            parsed = port-text.to-i64()
+            parsed: {
+                ok -> out.port = it
+
+                -> return
+            }
+        }
+    }
+    rest.starts-with('[') == false -> {
+        colon = rest.index(':')
+        colon < 0 -> out.host = rest
+        colon >= 0 -> {
+            out.host = rest.slice(0, colon)
+            port-text = rest.slice(limits.add-i64(colon, 1), rest.len())
+            parsed = port-text.to-i64()
+            parsed: {
+                ok -> out.port = it
+
+                -> return
+            }
+        }
+    }
+    out.host.len() == 0 -> return
+    out.port != 0 && (out.port < 1 || out.port > 65535) -> return
+    out.ok = true
+}
+
+cli.parse = (args []str) (out cli-options) {
+    out = cli.options()
+    index = 1
+    (index < args.len()) {
+        item-opt = args[index]: {
+            ok -> it
+
+            -> break
+        }
+        item = item-opt
+        item.len() == 0 -> {
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item == '--' -> {
+            index = limits.add-i64(index, 1)
+            break
+        }
+        ! item.starts-with('-') -> break
+        item == '-h' || item == '--help' -> {
+            out.print-help = true
+            return
+        }
+        item == '-V' || item == '--version' -> {
+            out.print-version = true
+            return
+        }
+        item == '-v' -> {
+            out.verbose = true
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item == '-q' -> {
+            out.quiet = true
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item == '-N' -> {
+            out.no-command = true
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item == '-n' -> {
+            out.no-stdin = true
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item == '-T' -> {
+            out.disable-tty = true
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item == '-t' -> {
+            out.force-tty = true
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item == '-4' || item == '-6' -> {
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item == '-p' || item == '-l' || item == '-i' || item == '-o' || item == '-L' || item == '-R' || item == '-D' || item == '-s' || item == '-J' -> {
+            value-opt, next = cli.take-value(args, index, item)
+            value = value-opt: {
+                ok -> it
+
+                -> {
+                    out.error = 'missing value for ' - item
+                    return
+                }
+            }
+            item == '-p' -> {
+                parsed = value.to-i64()
+                parsed: {
+                    ok -> {
+                        out.port = it
+                        out.port-set = true
+                        _
+                    }
+
+                    -> out.error = 'invalid port: ' - value
+                }
+            }
+            item == '-l' -> out.user = value
+            item == '-i' -> out.identity-files.push(value)
+            item == '-o' -> out.overrides.push(value)
+            item == '-L' -> out.local-forwards.push(value)
+            item == '-R' -> out.remote-forwards.push(value)
+            item == '-D' -> out.dynamic-forwards.push(value)
+            item == '-s' -> out.subsystem = value
+            item == '-J' -> out.proxy-jump = value
+            index = next
+            continue
+        }
+        item.starts-with('-p') && item.len() > 2 -> {
+            parsed = item.slice(2, item.len()).to-i64()
+            parsed: {
+                ok -> {
+                    out.port = it
+                    out.port-set = true
+                    _
+                }
+
+                -> out.error = 'invalid port: ' - item
+            }
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item.starts-with('-i') && item.len() > 2 -> {
+            out.identity-files.push(item.slice(2, item.len()))
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item.starts-with('-L') && item.len() > 2 -> {
+            out.local-forwards.push(item.slice(2, item.len()))
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item.starts-with('-R') && item.len() > 2 -> {
+            out.remote-forwards.push(item.slice(2, item.len()))
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item.starts-with('-D') && item.len() > 2 -> {
+            out.dynamic-forwards.push(item.slice(2, item.len()))
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        item.starts-with('-J') && item.len() > 2 -> {
+            out.proxy-jump = item.slice(2, item.len())
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        out.error = 'unknown option: ' - item
+        return
+    }
+    index >= args.len() -> {
+        out.print-help = true
+        return
+    }
+    target-opt = args[index]: {
+        ok -> it
+
+        -> {
+            out.print-help = true
+            return
+        }
+    }
+    host, user = cli.split-host(target-opt)
+    out.host = host
+    user.len() > 0 -> out.user = user
+    index = limits.add-i64(index, 1)
+    command []byte = with-cap(256)
+    (index < args.len()) {
+        part-opt = args[index]: {
+            ok -> it
+
+            -> break
+        }
+        command.len() > 0 -> command.push(32)
+        bytes = part-opt.to-bytes()
+        i <- [0..bytes.len()): {
+            value = bytes[i]: {
+                ok -> command.push(it)
+
+                -> continue
+            }
+        }
+        index = limits.add-i64(index, 1)
+    }
+    converted = command.to-str()
+    text = converted: {
+        ok -> it
+
+        -> ''
+    }
+    out.command = text
+}
+
+cli.log = (state cli-options, message str) {
+    state.quiet -> return
+    _ = tty.emit-err(message - '\n')
+}
+
+cli.load-identities = (state cli-options, cfg config.ssh-config) (out []keys.private-key) {
+    out = []
+    paths []str = []
+    i <- state.identity-files: {
+        value = i: {
+            ok -> it
+
+            -> continue
+        }
+        paths.push(config.expand-home(value))
+    }
+    paths.len() == 0 -> {
+        i <- cfg.identity-files: {
+            value = i: {
+                ok -> it
+
+                -> continue
+            }
+            paths.push(value)
+        }
+    }
+    paths.len() == 0 -> {
+        defaults = config.default-identity-files()
+        i <- defaults: {
+            value = i: {
+                ok -> it
+
+                -> continue
+            }
+            paths.push(value)
+        }
+    }
+    i <- paths: {
+        path = i: {
+            ok -> it
+
+            -> continue
+        }
+        text-opt = fs.read-str(path)
+        text = text-opt: {
+            ok -> it
+
+            -> ''
+        }
+        text.len() == 0 -> continue
+        key-opt = keys.parse-private-key(text, '')
+        key-opt: {
+            ok -> out.push(it)
+
+            -> continue
+        }
+    }
+}
+
+cli.check-host-key = (state cli-options, link ssh-client, cfg config.ssh-config) (out i64, message str) {
+    out = 0
+    message = ''
+    known-text = known.read(cfg.known-hosts)
+    status = client.host-status(link, known-text)
+    status == known.HOST-TRUSTED -> {
+        out = 0
+        return
+    }
+    fingerprint = client.fingerprint(link)
+    label = keys.host-name(link.host, link.port)
+    status == known.HOST-CHANGED -> {
+        cfg.strict == known.STRICT-NO -> {
+            message = 'WARNING: host key for ' - label - ' has changed (' - fingerprint - ')'
+            out = 0
+            return
+        }
+        message = 'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n' - 'host key for ' - label - ' does not match known_hosts (' - fingerprint - ')'
+        out = CLI-EXIT-FAILURE
+        return
+    }
+    cfg.strict == known.STRICT-YES -> {
+        message = 'host key verification failed for ' - label - ' (' - fingerprint - ')'
+        out = CLI-EXIT-FAILURE
+        return
+    }
+    cfg.strict == known.STRICT-NO -> {
+        _ = known.ensure-dir()
+        saved = client.remember-host(link, cfg.known-hosts)
+        message = 'WARNING: permanently added ' - label - ' to known hosts (' - fingerprint - ')'
+        ! saved -> message = 'WARNING: could not record ' - label - ' in ' - cfg.known-hosts
+        out = 0
+        return
+    }
+    cfg.strict == known.STRICT-ACCEPT-NEW || ! tty.is-tty(0) -> {
+        _ = known.ensure-dir()
+        saved = client.remember-host(link, cfg.known-hosts)
+        saved -> message = 'Warning: permanently added ' - label - ' to known hosts (' - fingerprint - ')'
+        ! saved -> message = 'Warning: could not record ' - label - ' in ' - cfg.known-hosts
+        out = 0
+        return
+    }
+    _ = tty.emit-err('The authenticity of host ' - label - ' can not be established.\n')
+    _ = tty.emit-err('ED25519 key fingerprint is ' - fingerprint - '.\n')
+    accepted = tty.confirm('Are you sure you want to continue connecting (yes/no)? ')
+    ! accepted -> {
+        message = 'host key verification failed for ' - label
+        out = CLI-EXIT-FAILURE
+        return
+    }
+    _ = known.ensure-dir()
+    saved = client.remember-host(link, cfg.known-hosts)
+    saved -> message = 'Warning: permanently added ' - label - ' to known hosts (' - fingerprint - ')'
+    ! saved -> message = 'Warning: could not record ' - label - ' in ' - cfg.known-hosts
+    out = 0
+}
+
+; Serves one ProxyJump hop in a forked child. The child authenticates to the
+; jump host, opens direct-tcpip to the real target, and reuses the forwarding
+; multiplexer as a bidirectional pump between that channel and the socketpair
+; handed back to the parent.
+cli.jump-serve = (state cli-options, cfg config.ssh-config, relay-fd i32) {
+    state.verbose -> {
+        _ = tty.emit-err('nossh: proxy jump child started, relay fd ' - relay-fd.to-str() - '\n')
+    }
+    endpoint = cli.parse-endpoint(cfg.proxy-jump)
+    ! endpoint.ok -> {
+        _ = tty.emit-err('nossh: invalid proxy jump: ' - cfg.proxy-jump - '\n')
+        exit(1)
+    }
+    jump-cfg = config.load(config.home() - '/.ssh/config', endpoint.host)
+    endpoint.user.len() > 0 -> jump-cfg.user = endpoint.user
+    endpoint.port > 0 -> jump-cfg.port = endpoint.port
+    jump-cfg.host-name.len() == 0 -> jump-cfg.host-name = endpoint.host
+    jump-cfg.user.len() == 0 -> jump-cfg.user = client.default-user()
+    i <- state.overrides: {
+        value = i: {
+            ok -> it
+
+            -> continue
+        }
+        jump-cfg = config.apply-option(jump-cfg, value, endpoint.host)
+    }
+    jump-cfg.known-hosts = config.expand-home(jump-cfg.known-hosts)
+    jump-cfg.proxy-jump = ''
+    state.verbose -> {
+        _ = tty.emit-err('nossh: proxy jump connecting to ' - jump-cfg.host-name - ':' - jump-cfg.port.to-str() - '\n')
+    }
+    link-opt, message = cli.establish(state, jump-cfg)
+    link ssh-client
+    link-opt: {
+        ok -> {
+            link = it
+            _
+        }
+
+        -> {
+            _ = tty.emit-err('nossh: ' - message - '\n')
+            exit(1)
+        }
+    }
+    state.verbose -> {
+        _ = tty.emit-err('nossh: proxy jump authenticated, opening direct-tcpip\n')
+    }
+    pipe = forward.new(link.state, link.host, link.port, link.known-text)
+    pipe = forward.open-direct(pipe, relay-fd, cfg.host-name, cfg.port)
+    pipe.status != 0 -> {
+        _ = tty.emit-err('nossh: ' - pipe.last-error - '\n')
+        forward.leave(pipe)
+        exit(1)
+    }
+    pipe = forward.run(pipe, -1, -1, -1)
+    forward.leave(pipe)
+}
+
+; Creates the socketpair used as the target byte stream and forks the jump
+; relay. The parent closes the child end and adopts the other end below.
+cli.open-jump = (state cli-options, cfg config.ssh-config) (out ?i64, message str) {
+    out = err('cli: cannot open proxy jump tunnel')
+    message = ''
+    endpoint = cli.parse-endpoint(cfg.proxy-jump)
+    ! endpoint.ok -> {
+        message = 'invalid proxy jump: ' - cfg.proxy-jump
+        return
+    }
+    near = -1
+    far = -1
+    linked = false
+    near, far, linked = posix.socket-pair()
+    state.verbose -> {
+        _ = tty.emit-err('nossh: proxy jump socketpair ' - near.to-str() - '/' - far.to-str() - '\n')
+    }
+    ! linked -> {
+        message = 'cannot create proxy jump tunnel'
+        return
+    }
+    pid = posix.fork-process()
+    pid < 0 -> {
+        _ = posix.close-fd(near.to-i32())
+        _ = posix.close-fd(far.to-i32())
+        message = 'cannot start proxy jump process'
+        return
+    }
+    pid == 0 -> {
+        _ = posix.close-fd(near.to-i32())
+        cli.jump-serve(state, cfg, far.to-i32())
+        exit(0)
+    }
+    _ = posix.close-fd(far.to-i32())
+    out = near
+}
+
+; Runs the connection: dial directly or adopt a ProxyJump tunnel, then do the
+; target handshake, host-key policy and authentication.
+cli.establish = (state cli-options, cfg config.ssh-config) (out ?ssh-client, message str) {
+    out = err('cli: connection failed')
+    message = ''
+    link ssh-client
+    state.verbose -> {
+        _ = tty.emit-err('nossh: establish ' - cfg.host-name - ':' - cfg.port.to-str() - ' proxy=' - cfg.proxy-jump - '\n')
+    }
+    cfg.proxy-jump.len() > 0 -> {
+        fd-opt, jump-message = cli.open-jump(state, cfg)
+        fd-opt: {
+            ok -> {
+                state.verbose -> {
+                    _ = tty.emit-err('nossh: proxy jump tunnel fd ready\n')
+                }
+                tunnel-opt = client.adopt(it)
+                tunnel-opt: {
+                    ok -> {
+                        link = it
+                        link.host = cfg.host-name
+                        link.port = cfg.port
+                        state.verbose -> {
+                            _ = tty.emit-err('nossh: proxy jump tunnel adopted\n')
+                        }
+                    }
+
+                    -> {
+                        message = 'connect to ' - cfg.host-name - ':' - cfg.port.to-str() - ' failed'
+                        out = err(message)
+                        return
+                    }
+                }
+            }
+
+            -> {
+                message = jump-message
+                out = err(message)
+                return
+            }
+        }
+    }
+    cfg.proxy-jump.len() == 0 -> {
+        dial-opt = client.dial(cfg.host-name, cfg.port, cfg.connect-timeout)
+        dial-opt: {
+            ok -> {
+                link = it
+                _
+            }
+
+            -> {
+                message = 'connect to ' - cfg.host-name - ':' - cfg.port.to-str() - ' failed'
+                out = err(message)
+                return
+            }
+        }
+    }
+    known-text = known.read(cfg.known-hosts)
+    link = client.handshake(link, known-text, false)
+    link.status != 0 -> {
+        message = 'handshake failed: ' - link.last-error
+        link.leave()
+        out = err(message)
+        return
+    }
+    code, warning = cli.check-host-key(state, link, cfg)
+    warning.len() > 0 -> {
+        _ = tty.emit-err(warning - '\n')
+    }
+    code != 0 -> {
+        link.leave()
+        out = err('host key verification failed')
+        return
+    }
+    identities = cli.load-identities(state, cfg)
+    password = ''
+    allow-password = cfg.password-auth && ! cfg.batch-mode
+    authenticated = false
+    attempts = 0
+    link, authenticated, auth-message = client.authenticate(link, cfg.user, password, identities, allow-password)
+    ! authenticated && allow-password && tty.is-tty(0) -> {
+        (attempts < CLI-PASSWORD-ATTEMPTS) {
+            attempts = limits.add-i64(attempts, 1)
+            entered-opt = tty.prompt-password(cfg.user - '@' - cfg.host-name - ' password: ')
+            entered = entered-opt: {
+                ok -> it
+
+                -> ''
+            }
+            entered.len() == 0 -> break
+            password = entered
+            link, authenticated, auth-message = client.authenticate(link, cfg.user, password, identities, allow-password)
+            authenticated -> break
+        }
+    }
+
+    ; Explicitly release each private key after authentication. Older compilers
+    ; treated the elemplace borrow as a fresh move and double-freed the key's
+    ; string fields; v0.4.47 records the borrow as TransferAlias and clones it,
+    ; so the single-step unwrap below is safe.
+    k <- identities: {
+        key = k: {
+            ok -> it
+
+            -> continue
+        }
+        key.leave()
+    }
+    ! authenticated -> {
+        message = auth-message
+        link.leave()
+        out = err(message)
+        return
+    }
+    out = link
+}
+
+forward-spec {
+    bind str
+    listen-port i64
+    host str
+    port i64
+    ok bool
+}
+
+; Parses [bind:]port[:host:hostport]. One or two fields describe a dynamic
+; (SOCKS) listener, three or four fields describe a fixed target.
+cli.parse-forward = (spec str) (out forward-spec) {
+    out.bind = '127.0.0.1'
+    out.listen-port = 0
+    out.host = ''
+    out.port = 0
+    out.ok = false
+    parts = spec.split(':')
+    count = parts.len()
+    count < 1 || count > 4 -> return
+    count == 1 -> {
+        value = parts[0]: {
+            ok -> it
+
+            -> ''
+        }
+        parsed = value.to-i64()
+        parsed: {
+            ok -> out.listen-port = it
+
+            -> return
+        }
+    }
+    count == 2 -> {
+        first = parts[0]: {
+            ok -> it
+
+            -> ''
+        }
+        second = parts[1]: {
+            ok -> it
+
+            -> ''
+        }
+        first.len() > 0 -> out.bind = first
+        parsed = second.to-i64()
+        parsed: {
+            ok -> out.listen-port = it
+
+            -> return
+        }
+    }
+    count == 3 -> {
+        first = parts[0]: {
+            ok -> it
+
+            -> ''
+        }
+        second = parts[1]: {
+            ok -> it
+
+            -> ''
+        }
+        third = parts[2]: {
+            ok -> it
+
+            -> ''
+        }
+        listen = first.to-i64()
+        target = third.to-i64()
+        listen: {
+            ok -> out.listen-port = it
+
+            -> return
+        }
+        target: {
+            ok -> out.port = it
+
+            -> return
+        }
+        out.host = second
+    }
+    count == 4 -> {
+        first = parts[0]: {
+            ok -> it
+
+            -> ''
+        }
+        second = parts[1]: {
+            ok -> it
+
+            -> ''
+        }
+        third = parts[2]: {
+            ok -> it
+
+            -> ''
+        }
+        fourth = parts[3]: {
+            ok -> it
+
+            -> ''
+        }
+        first.len() > 0 -> out.bind = first
+        listen = second.to-i64()
+        target = fourth.to-i64()
+        listen: {
+            ok -> out.listen-port = it
+
+            -> return
+        }
+        target: {
+            ok -> out.port = it
+
+            -> return
+        }
+        out.host = third
+    }
+    out.listen-port < 1 -> return
+    out.ok = true
+}
+
+cli.open-listener = (bind str, port i64, kind str, host str, target-port i64) (out ?forward.mux-listener, note str) {
+    out = err('cannot listen')
+    note = 'cannot listen on ' - bind - ':' - port.to-str()
+    listen-opt = net.listen-on(bind, port)
+    listener net.listener
+    listen-opt: {
+        ok -> {
+            listener = it
+            _
+        }
+
+        -> return
+    }
+    entry forward.mux-listener
+    entry.fd = listener.fd-of()
+    entry.kind = kind
+    entry.host = host
+    entry.port = target-port
+    out = entry
+    note = ''
+}
+
+cli.add-forwards = (state cli-options, pipe forward.mux) (out forward.mux, note str) {
+    out = pipe
+    note = ''
+    i <- state.local-forwards: {
+        spec-opt = i: {
+            ok -> it
+
+            -> continue
+        }
+        spec = cli.parse-forward(spec-opt)
+        spec.ok == false || spec.host.len() == 0 -> {
+            note = 'invalid -L specification: ' - spec-opt
+            continue
+        }
+        listener-opt, reason = cli.open-listener(spec.bind, spec.listen-port, forward.MUX-LISTEN-KIND-LOCAL, spec.host, spec.port)
+        listener forward.mux-listener
+        listener-opt: {
+            ok -> {
+                listener = it
+                _
+            }
+
+            -> {
+                note = reason
+                continue
+            }
+        }
+        out = forward.add-listener(out, listener)
+        cli.log(state, 'local forward ' - spec.bind - ':' - spec.listen-port.to-str() - ' -> ' - spec.host - ':' - spec.port.to-str())
+    }
+    i <- state.dynamic-forwards: {
+        spec-opt = i: {
+            ok -> it
+
+            -> continue
+        }
+        spec = cli.parse-forward(spec-opt)
+        spec.ok == false -> {
+            note = 'invalid -D specification: ' - spec-opt
+            continue
+        }
+        socks-opt, socks-reason = cli.open-listener(spec.bind, spec.listen-port, forward.MUX-LISTEN-KIND-SOCKS, spec.bind, spec.listen-port)
+        socks-listener forward.mux-listener
+        socks-opt: {
+            ok -> {
+                socks-listener = it
+                _
+            }
+
+            -> {
+                note = socks-reason
+                continue
+            }
+        }
+        out = forward.add-listener(out, socks-listener)
+        cli.log(state, 'dynamic forward ' - spec.bind - ':' - spec.listen-port.to-str())
+    }
+    i <- state.remote-forwards: {
+        spec-opt = i: {
+            ok -> it
+
+            -> continue
+        }
+        spec = cli.parse-forward(spec-opt)
+        spec.ok == false || spec.host.len() == 0 -> {
+            note = 'invalid -R specification: ' - spec-opt
+            continue
+        }
+        out, assigned = forward.request-remote(out, spec.bind, spec.listen-port)
+        out.status != 0 -> {
+            note = out.last-error
+            continue
+        }
+        cli.log(state, 'remote forward ' - spec.bind - ':' - assigned.to-str() - ' -> ' - spec.host - ':' - spec.port.to-str())
+        out = forward.add-remote(out, spec.bind, assigned, spec.host, spec.port)
+    }
+}
+
+cli.apply-config = (state cli-options, base config.ssh-config) (out config.ssh-config) {
+    out = base
+    out.host-name = state.host
+    state.port-set -> out.port = state.port
+    state.user.len() > 0 -> out.user = state.user
+    state.proxy-jump.len() > 0 -> {
+        jump-value = state.proxy-jump.trim().to-lower()
+        jump-value == 'none' -> out.proxy-jump = ''
+        jump-value != 'none' -> out.proxy-jump = state.proxy-jump
+    }
+    out.user.len() == 0 -> out.user = client.default-user()
+    out.host-name.len() == 0 -> out.host-name = ''
+    i <- state.overrides: {
+        value = i: {
+            ok -> it
+
+            -> continue
+        }
+        out = config.apply-option(out, value, out.host-name)
+    }
+}
+
+cli.run = () (out i64) {
+    out = CLI-EXIT-FAILURE
+    args = os.args()
+    state = cli.parse(args)
+    state.print-help -> {
+        _ = tty.emit(cli.help())
+        out = 0
+        return
+    }
+    state.print-version -> {
+        _ = tty.emit(cli.version() - '\n')
+        out = 0
+        return
+    }
+    state.error.len() > 0 -> {
+        _ = tty.emit-err('nossh: ' - state.error - '\n')
+        _ = tty.emit-err(cli.usage())
+        return
+    }
+    state.host.len() == 0 -> {
+        _ = tty.emit-err(cli.usage())
+        return
+    }
+    config-path = config.home() - '/.ssh/config'
+    base = config.load(config-path, state.host)
+    cfg = cli.apply-config(state, base)
+    cfg.known-hosts = config.expand-home(cfg.known-hosts)
+    link-opt, message = cli.establish(state, cfg)
+    link ssh-client
+    link-opt: {
+        ok -> {
+            link = it
+            _
+        }
+
+        -> {
+            _ = tty.emit-err('nossh: ' - message - '\n')
+            return
+        }
+    }
+    pipe = forward.new(link.state, link.host, link.port, link.known-text)
+    pipe, forward-message = cli.add-forwards(state, pipe)
+    forward-message.len() > 0 -> {
+        _ = tty.emit-err('nossh: ' - forward-message - '\n')
+    }
+    pipe.status != 0 -> {
+        _ = tty.emit-err('nossh: ' - pipe.last-error - '\n')
+        forward.leave(pipe)
+        return
+    }
+    wants-session = ! state.no-command
+    tty-attached = tty.is-tty(0)
+    use-tty = wants-session && tty-attached && ! state.disable-tty
+    state.force-tty -> use-tty = wants-session
+    wants-session -> {
+        session-opt = client.open-session(link)
+        sess ssh-session
+        session-opt: {
+            ok -> {
+                sess = it
+                _
+            }
+
+            -> {
+                _ = tty.emit-err('nossh: cannot open session channel\n')
+                forward.leave(pipe)
+                return
+            }
+        }
+        accepted = true
+        state.subsystem.len() > 0 -> {
+            sess, accepted = client.request-subsystem(sess, state.subsystem)
+        }
+        state.subsystem.len() == 0 && use-tty -> {
+            cols, rows, sized = tty.size-of(0)
+            term = tty.term-type()
+            sess, accepted = client.request-pty(sess, term, cols, rows)
+            _ = sized
+        }
+        state.subsystem.len() == 0 && state.command.len() > 0 -> {
+            sess, accepted = client.request-exec(sess, state.command)
+        }
+        state.subsystem.len() == 0 && state.command.len() == 0 -> {
+            sess, accepted = client.request-shell(sess)
+        }
+        ! accepted -> {
+            _ = tty.emit-err('nossh: remote request was refused\n')
+            sess.leave()
+            forward.leave(pipe)
+            return
+        }
+        pipe = forward.attach-session(pipe, sess)
+        pipe.tty = use-tty
+        pipe.stdin-open = ! state.no-stdin
+        raw-opt = tty.raw(0)
+        raw-opt: {
+            ok -> {
+                pipe = forward.run(pipe, 1, 2, 0)
+                tty.restore-mode(it)
+                _
+            }
+
+            -> {
+                pipe = forward.run(pipe, 1, 2, 0)
+                _
+            }
+        }
+        out = forward.exit-code(pipe)
+        forward.leave(pipe)
+        return
+    }
+    pipe.stdin-open = false
+    pipe = forward.run(pipe, 1, 2, -1)
+    out = 0
+    forward.leave(pipe)
+}
+
+cli.t1 = (state cli-options, cfg config.ssh-config) (out ?ssh-client, message str) {
+    out = err('x')
+    message = ''
+}
+
+cli.t2 = (state cli-options, cfg config.ssh-config) (out ?ssh-client, message str) {
+    out = err('x')
+    message = ''
+    link ssh-client
+    link-opt = client.dial(cfg.host-name, cfg.port, cfg.connect-timeout)
+    link-opt: {
+        ok -> {
+            link = it
+            _
+        }
+
+        -> return
+    }
+    out = link
+}

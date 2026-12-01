@@ -375,7 +375,6 @@ accept-init = (state transport, client bool) (out transport, remote-init []byte,
         }
     }
     out = transport.begin-kex(out, selected.strict)
-    print('KEX-DEBUG-REMOTE ' - offer.kex - ' STRICT ' - selected.strict)
 }
 
 exchange-init = (state transport, client bool, initiate bool) (out transport, local-init []byte, remote-init []byte, selected transport.negotiated) {
@@ -433,7 +432,7 @@ rekey-state = (state transport) (out transport, ready bool) {
     ready = true
 }
 
-complete-client = (state transport, host str, port i64, known-hosts str, local-init []byte, remote-init []byte, selected transport.negotiated, initial bool) (out transport) {
+complete-client = (state transport, host str, port i64, known-hosts str, local-init []byte, remote-init []byte, selected transport.negotiated, initial bool, enforce bool) (out transport) {
     out = state
     local-opt = kex.generate-ephemeral()
     local-key ephemeral
@@ -497,7 +496,7 @@ complete-client = (state transport, host str, port i64, known-hosts str, local-i
         local-key.leave()
         return
     }
-    known-host-status(accepted.host-key, known-hosts, host, port) != 1 -> {
+    enforce && known-host-status(accepted.host-key, known-hosts, host, port) != 1 -> {
         crypto.wipe(accepted.shared)
         local-key.leave()
         out = transport.fail(out, 'kex: host key is not trusted')
@@ -533,7 +532,10 @@ complete-client = (state transport, host str, port i64, known-hosts str, local-i
     local-key.leave()
 }
 
-kex.client-handshake = (state transport, host str, port i64, known-hosts str) (out transport) {
+; enforce=false completes the key exchange before host-key verification, so the
+; caller can apply its own known_hosts policy (ask / accept-new) on the pinned
+; blob instead of failing the handshake.
+kex.client-handshake-policy = (state transport, host str, port i64, known-hosts str, enforce bool) (out transport) {
     out = state
     out = transport.exchange-identification(out)
     out.status != 0 -> return
@@ -542,7 +544,11 @@ kex.client-handshake = (state transport, host str, port i64, known-hosts str) (o
     selected transport.negotiated
     out, local-init, remote-init, selected = exchange-init(out, true, true)
     out.status != 0 -> return
-    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, true)
+    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, true, enforce)
+}
+
+kex.client-handshake = (state transport, host str, port i64, known-hosts str) (out transport) {
+    out = kex.client-handshake-policy(state, host, port, known-hosts, true)
 }
 
 kex.client-rekey = (state transport, host str, port i64, known-hosts str) (out transport) {
@@ -554,7 +560,7 @@ kex.client-rekey = (state transport, host str, port i64, known-hosts str) (out t
     selected transport.negotiated
     out, local-init, remote-init, selected = exchange-init(out, true, true)
     out.status != 0 -> return
-    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, false)
+    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, false, true)
 }
 
 kex.client-respond = (state transport, host str, port i64, known-hosts str) (out transport) {
@@ -566,7 +572,7 @@ kex.client-respond = (state transport, host str, port i64, known-hosts str) (out
     selected transport.negotiated
     out, local-init, remote-init, selected = exchange-init(out, true, false)
     out.status != 0 -> return
-    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, false)
+    out = complete-client(out, host, port, known-hosts, local-init, remote-init, selected, false, true)
 }
 
 complete-server = (state transport, host keys.private-key, local-init []byte, remote-init []byte, selected transport.negotiated, initial bool) (out transport) {

@@ -7,6 +7,19 @@ sidebar_position: 2
 本頁面收錄 Nolang 各版本的發布紀錄，與倉庫根目錄的 `HISTORY.md` 保持一致。
 
 
+## v0.2.0
+
+- feat(cli): add ssh-compatible command line with ssh_config overrides and ssh-style exit codes
+- feat(auth): implement publickey, password and keyboard-interactive client authentication
+- feat(session): support exec, shell, pty, subsystem, env and window-change requests
+- feat(forward): add multiplexed local, remote and SOCKS5 port forwarding
+- feat(proxyjump): add single-hop -J / ProxyJump via direct-tcpip relay with config and -o overrides
+- feat(known): add known_hosts matching and StrictHostKeyChecking policy
+- fix(channel): implement RFC 4254 framing and use peer channel ids for outbound packets
+- fix(auth): release identity list entries explicitly after authentication on compiler v0.4.47
+- build: pin package and CI workflows to compiler v0.4.47
+- test(interop): cover exec, forwarding, pty and ProxyJump against a local SSH server
+
 ## v0.1.6
 
 - feat(docs): document `no install` for binaries and `no add` for the prebuilt AST package

@@ -35,6 +35,9 @@ _recv = (fd i32, buf *byte, n i64, flags i32) (n i64)
 _read = (fd i32, buf *byte, n i64) (n i64)
 
 #{c}
+_write = (fd i32, buf *byte, n i64) (n i64)
+
+#{c}
 _getentropy = (buf *byte, n i64) (rc i32)
 
 #{c}
@@ -49,6 +52,12 @@ _signal = (signum i32, handler *byte) (previous i64)
 #{c}
 _socketpair = (domain i32, type i32, protocol i32, fds *byte) (rc i32)
 
+#{c}
+_fork = () (pid i32)
+
+#{c}
+_waitpid = (pid i32, status *byte, options i32) (rc i32)
+
 socket-pair = () (a i64, b i64, ok bool) {
     a = -1
     b = -1
@@ -59,6 +68,17 @@ socket-pair = () (a i64, b i64, ok bool) {
     a = raw.load-le-u32(0).to-i64()
     b = raw.load-le-u32(4).to-i64()
     ok = true
+}
+
+fork-process = () (out i64) {
+    out = _fork().to-i64()
+}
+
+wait-process = (pid i64) {
+    pid <= 0 -> return
+    status []byte = with-len(4)
+    rc = _waitpid(pid.to-i32(), status as *byte, 0)
+    _ = rc
 }
 
 set-nonblock = (fd i32) (ok bool) {
@@ -163,6 +183,30 @@ recv-some = (fd i32, n i64) (out ?[]byte, status i64) {
     }
     errno = os.get-errno()
     errno == EINTR || errno == EAGAIN-DARWIN || errno == EAGAIN-LINUX -> status = -2
+}
+
+; Plain descriptor write (pipes, terminals, files). `send` is socket-only, so
+; stdout/stderr must go through write(2).
+write-fd = (fd i32, data []byte) (ok bool) {
+    ok = false
+    fd < 0 -> return
+    data.len() == 0 -> {
+        ok = true
+        return
+    }
+    pos = 0
+    (pos < data.len()) {
+        chunk = data.slice(pos, data.len())
+        written = _write(fd, chunk as *byte, chunk.len())
+        written > 0 -> {
+            pos = limits.add-i64(pos, written)
+            continue
+        }
+        errno = os.get-errno()
+        errno == EINTR -> continue
+        return
+    }
+    ok = true
 }
 
 read-some = (fd i32, data []byte) (n i64) {

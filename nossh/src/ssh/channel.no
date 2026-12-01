@@ -1,0 +1,639 @@
+# nossh/src/ssh/limits
+# nossh/src/ssh/wire
+
+; RFC 4254 connection-layer framing. Every function is a pure payload builder or
+; parser so channel state machines stay in their owning module.
+MSG-GLOBAL-REQUEST i64 = 80
+MSG-REQUEST-SUCCESS i64 = 81
+MSG-REQUEST-FAILURE i64 = 82
+MSG-CHANNEL-OPEN i64 = 90
+MSG-CHANNEL-OPEN-CONFIRMATION i64 = 91
+MSG-CHANNEL-OPEN-FAILURE i64 = 92
+MSG-CHANNEL-WINDOW-ADJUST i64 = 93
+MSG-CHANNEL-DATA i64 = 94
+MSG-CHANNEL-EXTENDED-DATA i64 = 95
+MSG-CHANNEL-EOF i64 = 96
+MSG-CHANNEL-CLOSE i64 = 97
+MSG-CHANNEL-REQUEST i64 = 98
+MSG-CHANNEL-SUCCESS i64 = 99
+MSG-CHANNEL-FAILURE i64 = 100
+
+EXTENDED-STDERR i64 = 1
+OPEN-ADMINISTRATIVELY-PROHIBITED i64 = 1
+OPEN-CONNECT-FAILED i64 = 2
+OPEN-UNKNOWN-CHANNEL-TYPE i64 = 3
+OPEN-RESOURCE-SHORTAGE i64 = 4
+
+channel-open {
+    sender u32
+    window u32
+    max-packet u32
+    kind str
+    host str
+    port u32
+    origin-host str
+    origin-port u32
+}
+
+channel-confirm {
+    recipient u32
+    sender u32
+    window u32
+    max-packet u32
+}
+
+channel-request {
+    id u32
+    kind str
+    want-reply bool
+    body []byte
+}
+
+channel-failure {
+    recipient u32
+    reason u32
+    description str
+}
+
+; Local blob reader: `wire.read-bytes` is shadowed by the std fs helper when a
+; module is compiled as an entry file, so the length-prefixed slice is decoded
+; here with the unambiguous u32 reader.
+read-blob = (data []byte, pos i64, max-len i64) (out ?[]byte, next i64) {
+    out = err('channel: malformed binary field')
+    next = 0
+    size-opt, after = wire.read-u32(data, pos)
+    size = size-opt: {
+        ok -> it.to-i64()
+
+        -> return
+    }
+    size < 0 || size > max-len -> return
+    end = limits.add-i64(after, size)
+    end > data.len() -> return
+    blob []byte = with-cap(size)
+    size > 0 -> blob.extend(data.slice(after, end))
+    out = blob
+    next = end
+}
+
+open-payload = (local-id i64, window i64, max-packet i64, kind str) (out ?[]byte) {
+    out = err('channel: invalid open request')
+    local-id < 0 || local-id > 4294967295 || window < 0 || window > 4294967295 -> return
+    max-packet < 1 || max-packet > 4294967295 || kind.len() == 0 || kind.len() > 64 -> return
+    packet []byte = with-cap(limits.add-i64(kind.len(), 32))
+    packet.push(MSG-CHANNEL-OPEN)
+    packet = wire.write-string(packet, kind)
+    packet = wire.write-u32(packet, (local-id & 4294967295))
+    packet = wire.write-u32(packet, (window & 4294967295))
+    packet = wire.write-u32(packet, (max-packet & 4294967295))
+    out = packet
+}
+
+session-open-payload = (local-id i64, window i64, max-packet i64) (out ?[]byte) {
+    out = open-payload(local-id, window, max-packet, 'session')
+}
+
+direct-tcpip-open-payload = (local-id i64, window i64, max-packet i64, host str, port i64, origin-host str, origin-port i64) (out ?[]byte) {
+    out = err('channel: invalid direct-tcpip request')
+    base-opt = open-payload(local-id, window, max-packet, 'direct-tcpip')
+    base = base-opt: {
+        ok -> it
+
+        -> return
+    }
+    host.len() == 0 || host.len() > limits.MAX-STRING -> return
+    origin-host.len() > limits.MAX-STRING -> return
+    port < 0 || port > 65535 || origin-port < 0 || origin-port > 65535 -> return
+    packet []byte = with-cap(limits.add-i64(base.len(), limits.add-i64(host.len(), origin-host.len())))
+    packet.extend(base)
+    packet = wire.write-string(packet, host)
+    packet = wire.write-u32(packet, (port & 4294967295))
+    packet = wire.write-string(packet, origin-host)
+    packet = wire.write-u32(packet, (origin-port & 4294967295))
+    out = packet
+}
+
+forwarded-tcpip-open-payload = (local-id i64, window i64, max-packet i64, host str, port i64, origin-host str, origin-port i64) (out ?[]byte) {
+    out = err('channel: invalid forwarded-tcpip request')
+    base-opt = open-payload(local-id, window, max-packet, 'forwarded-tcpip')
+    base = base-opt: {
+        ok -> it
+
+        -> return
+    }
+    host.len() > limits.MAX-STRING || origin-host.len() > limits.MAX-STRING -> return
+    port < 0 || port > 65535 || origin-port < 0 || origin-port > 65535 -> return
+    packet []byte = with-cap(limits.add-i64(base.len(), limits.add-i64(host.len(), origin-host.len())))
+    packet.extend(base)
+    packet = wire.write-string(packet, host)
+    packet = wire.write-u32(packet, (port & 4294967295))
+    packet = wire.write-string(packet, origin-host)
+    packet = wire.write-u32(packet, (origin-port & 4294967295))
+    out = packet
+}
+
+parse-open = (payload []byte) (out ?channel-open) {
+    out = err('channel: malformed channel open')
+    payload.len() < 17 || payload.len() > limits.MAX-PACKET -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-CHANNEL-OPEN -> return
+    kind-opt, pos = wire.read-string(payload, 1, 64)
+    result channel-open
+    result.kind = kind-opt: {
+        ok -> it
+
+        -> return
+    }
+    sender-opt, pos = wire.read-u32(payload, pos)
+    result.sender = sender-opt: {
+        ok -> it
+
+        -> return
+    }
+    window-opt, pos = wire.read-u32(payload, pos)
+    result.window = window-opt: {
+        ok -> it
+
+        -> return
+    }
+    packet-opt, pos = wire.read-u32(payload, pos)
+    result.max-packet = packet-opt: {
+        ok -> it
+
+        -> return
+    }
+    result.host = ''
+    result.port = 0
+    result.origin-host = ''
+    result.origin-port = 0
+    result.kind == 'direct-tcpip' || result.kind == 'forwarded-tcpip' -> {
+        host-opt, next = wire.read-string(payload, pos, limits.MAX-STRING)
+        result.host = host-opt: {
+            ok -> it
+
+            -> return
+        }
+        port-opt, next = wire.read-u32(payload, next)
+        result.port = port-opt: {
+            ok -> it
+
+            -> return
+        }
+        origin-opt, next = wire.read-string(payload, next, limits.MAX-STRING)
+        result.origin-host = origin-opt: {
+            ok -> it
+
+            -> return
+        }
+        origin-port-opt, pos = wire.read-u32(payload, next)
+        result.origin-port = origin-port-opt: {
+            ok -> it
+
+            -> return
+        }
+    }
+    pos != payload.len() -> return
+    out = result
+}
+
+open-confirmation-payload = (recipient i64, sender i64, window i64, max-packet i64) (out ?[]byte) {
+    out = err('channel: invalid open confirmation')
+    recipient < 0 || recipient > 4294967295 || sender < 0 || sender > 4294967295 -> return
+    window < 0 || window > 4294967295 || max-packet < 1 || max-packet > 4294967295 -> return
+    packet []byte = with-cap(17)
+    packet.push(MSG-CHANNEL-OPEN-CONFIRMATION)
+    packet = wire.write-u32(packet, (recipient & 4294967295))
+    packet = wire.write-u32(packet, (sender & 4294967295))
+    packet = wire.write-u32(packet, (window & 4294967295))
+    packet = wire.write-u32(packet, (max-packet & 4294967295))
+    out = packet
+}
+
+parse-open-confirmation = (payload []byte) (out ?channel-confirm) {
+    out = err('channel: malformed open confirmation')
+    payload.len() != 17 -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-CHANNEL-OPEN-CONFIRMATION -> return
+    result channel-confirm
+    recipient-opt, pos = wire.read-u32(payload, 1)
+    result.recipient = recipient-opt: {
+        ok -> it
+
+        -> return
+    }
+    sender-opt, pos = wire.read-u32(payload, pos)
+    result.sender = sender-opt: {
+        ok -> it
+
+        -> return
+    }
+    window-opt, pos = wire.read-u32(payload, pos)
+    result.window = window-opt: {
+        ok -> it
+
+        -> return
+    }
+    packet-opt, pos = wire.read-u32(payload, pos)
+    result.max-packet = packet-opt: {
+        ok -> it
+
+        -> return
+    }
+    pos != payload.len() -> return
+    out = result
+}
+
+open-failure-payload = (recipient i64, reason i64, description str) (out ?[]byte) {
+    out = err('channel: invalid open failure')
+    recipient < 0 || recipient > 4294967295 || reason < 1 || reason > 4 -> return
+    description.len() > 1024 -> return
+    packet []byte = with-cap(limits.add-i64(description.len(), 16))
+    packet.push(MSG-CHANNEL-OPEN-FAILURE)
+    packet = wire.write-u32(packet, (recipient & 4294967295))
+    packet = wire.write-u32(packet, (reason & 4294967295))
+    packet = wire.write-string(packet, description)
+    packet = wire.write-string(packet, '')
+    out = packet
+}
+
+parse-open-failure = (payload []byte) (out ?channel-failure) {
+    out = err('channel: malformed open failure')
+    payload.len() < 13 -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-CHANNEL-OPEN-FAILURE -> return
+    result channel-failure
+    recipient-opt, pos = wire.read-u32(payload, 1)
+    result.recipient = recipient-opt: {
+        ok -> it
+
+        -> return
+    }
+    reason-opt, pos = wire.read-u32(payload, pos)
+    result.reason = reason-opt: {
+        ok -> it
+
+        -> return
+    }
+    description-opt, pos = wire.read-string(payload, pos, 1024)
+    result.description = description-opt: {
+        ok -> it
+
+        -> return
+    }
+    _ = pos
+    out = result
+}
+
+window-adjust-payload = (id i64, bytes i64) (out ?[]byte) {
+    out = err('channel: invalid window adjust')
+    id < 0 || id > 4294967295 || bytes < 1 || bytes > 4294967295 -> return
+    packet []byte = with-cap(9)
+    packet.push(MSG-CHANNEL-WINDOW-ADJUST)
+    packet = wire.write-u32(packet, (id & 4294967295))
+    packet = wire.write-u32(packet, (bytes & 4294967295))
+    out = packet
+}
+
+data-payload = (id i64, data []byte) (out ?[]byte) {
+    out = err('channel: invalid channel data')
+    id < 0 || id > 4294967295 || data.len() == 0 || data.len() > limits.MAX-CHANNEL-DATA -> return
+    packet []byte = with-cap(limits.add-i64(data.len(), 9))
+    packet.push(MSG-CHANNEL-DATA)
+    packet = wire.write-u32(packet, (id & 4294967295))
+    packet = wire.write-bytes(packet, data)
+    out = packet
+}
+
+extended-data-payload = (id i64, code i64, data []byte) (out ?[]byte) {
+    out = err('channel: invalid extended channel data')
+    id < 0 || id > 4294967295 || code < 0 || code > 4294967295 -> return
+    data.len() == 0 || data.len() > limits.MAX-CHANNEL-DATA -> return
+    packet []byte = with-cap(limits.add-i64(data.len(), 13))
+    packet.push(MSG-CHANNEL-EXTENDED-DATA)
+    packet = wire.write-u32(packet, (id & 4294967295))
+    packet = wire.write-u32(packet, (code & 4294967295))
+    packet = wire.write-bytes(packet, data)
+    out = packet
+}
+
+id-payload = (message i64, id i64) (out ?[]byte) {
+    out = err('channel: invalid channel identifier')
+    id < 0 || id > 4294967295 -> return
+    packet []byte = with-cap(5)
+    packet.push(message)
+    packet = wire.write-u32(packet, (id & 4294967295))
+    out = packet
+}
+
+eof-payload = (id i64) (out ?[]byte) {
+    out = id-payload(MSG-CHANNEL-EOF, id)
+}
+
+close-payload = (id i64) (out ?[]byte) {
+    out = id-payload(MSG-CHANNEL-CLOSE, id)
+}
+
+success-payload = (id i64) (out ?[]byte) {
+    out = id-payload(MSG-CHANNEL-SUCCESS, id)
+}
+
+failure-payload = (id i64) (out ?[]byte) {
+    out = id-payload(MSG-CHANNEL-FAILURE, id)
+}
+
+request-success-payload = () (out []byte) {
+    out = with-cap(1)
+    out.push(MSG-REQUEST-SUCCESS)
+}
+
+request-failure-payload = () (out []byte) {
+    out = with-cap(1)
+    out.push(MSG-REQUEST-FAILURE)
+}
+
+request-payload = (id i64, kind str, want-reply bool, body []byte) (out ?[]byte) {
+    out = err('channel: invalid channel request')
+    id < 0 || id > 4294967295 || kind.len() == 0 || kind.len() > 64 -> return
+    body.len() > limits.MAX-PACKET -> return
+    packet []byte = with-cap(limits.add-i64(limits.add-i64(kind.len(), body.len()), 16))
+    packet.push(MSG-CHANNEL-REQUEST)
+    packet = wire.write-u32(packet, (id & 4294967295))
+    packet = wire.write-string(packet, kind)
+    want-reply -> packet.push(1)
+    ! want-reply -> packet.push(0)
+    packet.extend(body)
+    out = packet
+}
+
+pty-body = (term str, cols i64, rows i64, width i64, height i64, modes []byte) (out ?[]byte) {
+    out = err('channel: invalid pty request')
+    term.len() > 64 || cols < 0 || rows < 0 || width < 0 || height < 0 -> return
+    cols > 65535 || rows > 65535 || width > 65535 || height > 65535 -> return
+    modes.len() > 1024 -> return
+    body []byte = with-cap(limits.add-i64(term.len(), 32))
+    body = wire.write-string(body, term)
+    body = wire.write-u32(body, (cols & 4294967295))
+    body = wire.write-u32(body, (rows & 4294967295))
+    body = wire.write-u32(body, (width & 4294967295))
+    body = wire.write-u32(body, (height & 4294967295))
+    body = wire.write-bytes(body, modes)
+    out = body
+}
+
+pty-request-payload = (id i64, term str, cols i64, rows i64, width i64, height i64) (out ?[]byte) {
+    out = err('channel: invalid pty request')
+    modes []byte = with-cap(1)
+    modes.push(0)
+    body-opt = pty-body(term, cols, rows, width, height, modes)
+    body = body-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = request-payload(id, 'pty-req', true, body)
+}
+
+env-request-payload = (id i64, name str, value str) (out ?[]byte) {
+    out = err('channel: invalid env request')
+    name.len() == 0 || name.len() > 256 || value.len() > 4096 -> return
+    body []byte = with-cap(limits.add-i64(name.len(), value.len()))
+    body = wire.write-string(body, name)
+    body = wire.write-string(body, value)
+    out = request-payload(id, 'env', false, body)
+}
+
+window-change-payload = (id i64, cols i64, rows i64, width i64, height i64) (out ?[]byte) {
+    out = err('channel: invalid window change')
+    cols < 0 || rows < 0 || width < 0 || height < 0 -> return
+    cols > 65535 || rows > 65535 || width > 65535 || height > 65535 -> return
+    body []byte = with-cap(16)
+    body = wire.write-u32(body, (cols & 4294967295))
+    body = wire.write-u32(body, (rows & 4294967295))
+    body = wire.write-u32(body, (width & 4294967295))
+    body = wire.write-u32(body, (height & 4294967295))
+    out = request-payload(id, 'window-change', false, body)
+}
+
+exec-request-payload = (id i64, command str) (out ?[]byte) {
+    out = err('channel: invalid exec request')
+    command.len() == 0 || command.len() > limits.MAX-STRING -> return
+    body []byte = with-cap(command.len())
+    body = wire.write-string(body, command)
+    out = request-payload(id, 'exec', true, body)
+}
+
+shell-request-payload = (id i64) (out ?[]byte) {
+    body []byte = []
+    out = request-payload(id, 'shell', true, body)
+}
+
+subsystem-request-payload = (id i64, name str) (out ?[]byte) {
+    out = err('channel: invalid subsystem request')
+    name.len() == 0 || name.len() > 128 -> return
+    body []byte = with-cap(name.len())
+    body = wire.write-string(body, name)
+    out = request-payload(id, 'subsystem', true, body)
+}
+
+signal-request-payload = (id i64, name str) (out ?[]byte) {
+    out = err('channel: invalid signal request')
+    name.len() == 0 || name.len() > 64 -> return
+    body []byte = with-cap(name.len())
+    body = wire.write-string(body, name)
+    out = request-payload(id, 'signal', false, body)
+}
+
+exit-status-body = (status i64) (out ?[]byte) {
+    out = err('channel: invalid exit status')
+    status < -2147483648 || status > 4294967295 -> return
+    body []byte = with-cap(4)
+    body = wire.write-u32(body, (status & 4294967295))
+    out = body
+}
+
+exit-status-request-payload = (id i64, status i64) (out ?[]byte) {
+    out = err('channel: invalid exit status')
+    body-opt = exit-status-body(status)
+    body = body-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = request-payload(id, 'exit-status', false, body)
+}
+
+read-u32-at = (data []byte, pos i64) (out u32, next i64) {
+    out = 0
+    next = pos
+    value-opt, after = wire.read-u32(data, pos)
+    value = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = value
+    next = after
+}
+
+parse-channel-id = (payload []byte) (out ?u32, next i64) {
+    out = err('channel: malformed channel message')
+    next = 0
+    payload.len() < 5 -> return
+    value-opt, after = wire.read-u32(payload, 1)
+    id = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = id
+    next = after
+}
+
+parse-data = (payload []byte) (out ?[]byte, next i64) {
+    out = err('channel: malformed channel data')
+    next = 0
+    payload.len() < 9 || payload.len() > limits.MAX-PACKET -> return
+    id-opt, pos = wire.read-u32(payload, 1)
+    _ = id-opt
+    data-opt, after = read-blob(payload, pos, limits.MAX-CHANNEL-DATA)
+    data = data-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = data
+    next = after
+}
+
+parse-extended-data = (payload []byte) (out ?[]byte, code i64, next i64) {
+    out = err('channel: malformed extended data')
+    code = 0
+    next = 0
+    payload.len() < 13 || payload.len() > limits.MAX-PACKET -> return
+    id-opt, pos = wire.read-u32(payload, 1)
+    _ = id-opt
+    code-opt, pos = wire.read-u32(payload, pos)
+    code = code-opt: {
+        ok -> it.to-i64()
+
+        -> return
+    }
+    data-opt, after = read-blob(payload, pos, limits.MAX-CHANNEL-DATA)
+    data = data-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = data
+    next = after
+}
+
+parse-request = (payload []byte) (out ?channel-request) {
+    out = err('channel: malformed channel request')
+    payload.len() < 6 -> return
+    first = payload[0]: {
+        ok -> it
+
+        -> return
+    }
+    first.to-i64() != MSG-CHANNEL-REQUEST -> return
+    result channel-request
+    id-opt, pos = wire.read-u32(payload, 1)
+    result.id = id-opt: {
+        ok -> it
+
+        -> return
+    }
+    kind-opt, pos = wire.read-string(payload, pos, 64)
+    result.kind = kind-opt: {
+        ok -> it
+
+        -> return
+    }
+    want-opt = payload[pos]: {
+        ok -> it
+
+        -> return
+    }
+    result.want-reply = want-opt != 0
+    pos = limits.add-i64(pos, 1)
+    body []byte = with-cap(limits.sub-i64(payload.len(), pos))
+    pos < payload.len() -> body.extend(payload.slice(pos, payload.len()))
+    result.body = body
+    out = result
+}
+
+parse-global-request = (payload []byte) (out ?str, want-reply bool, body []byte) {
+    out = err('channel: malformed global request')
+    want-reply = false
+    body = []
+    payload.len() < 5 -> return
+    name-opt, pos = wire.read-string(payload, 1, 256)
+    name = name-opt: {
+        ok -> it
+
+        -> return
+    }
+    want-opt = payload[pos]: {
+        ok -> it
+
+        -> return
+    }
+    want-reply = want-opt != 0
+    pos = limits.add-i64(pos, 1)
+    rest []byte = with-cap(limits.sub-i64(payload.len(), pos))
+    pos < payload.len() -> rest.extend(payload.slice(pos, payload.len()))
+    out = name
+    body = rest
+}
+
+tcpip-forward-payload = (kind str, host str, port i64) (out ?[]byte) {
+    out = err('channel: invalid tcpip-forward request')
+    host.len() == 0 || host.len() > limits.MAX-STRING -> return
+    port < 0 || port > 65535 -> return
+    packet []byte = with-cap(limits.add-i64(host.len(), 16))
+    packet.push(MSG-GLOBAL-REQUEST)
+    packet = wire.write-string(packet, kind)
+    packet.push(1)
+    packet = wire.write-string(packet, host)
+    packet = wire.write-u32(packet, (port & 4294967295))
+    out = packet
+}
+
+parse-port = (body []byte) (out ?u32) {
+    out = err('channel: malformed port reply')
+    body.len() != 4 -> return
+    value-opt, next = wire.read-u32(body, 0)
+    port = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    next != 4 -> return
+    out = port
+}
+
+parse-exit-status = (body []byte) (out ?i64) {
+    out = err('channel: malformed exit status')
+    body.len() != 4 -> return
+    value-opt, next = wire.read-u32(body, 0)
+    value = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    next != 4 -> return
+    out = value.to-i64()
+}

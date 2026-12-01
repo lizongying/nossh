@@ -1,0 +1,354 @@
+# nossh/src/ssh/channel
+# nossh/src/ssh/limits
+
+expect-open = (pass i64) (out i64) {
+    out = pass
+    payload-opt = channel.session-open-payload(7, 2097152, 32768)
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-OPEN payload failed')
+            return
+        }
+    }
+    parsed-opt = channel.parse-open(payload)
+    parsed = parsed-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-OPEN parse failed')
+            return
+        }
+    }
+    parsed.kind == 'session' -> out = pass
+    parsed.kind != 'session' -> out = 0
+    parsed.sender.to-i64() == 7 -> out = out
+    parsed.sender.to-i64() != 7 -> out = 0
+    parsed.window.to-i64() == 2097152 -> out = out
+    parsed.window.to-i64() != 2097152 -> out = 0
+    parsed.max-packet.to-i64() == 32768 -> out = out
+    parsed.max-packet.to-i64() != 32768 -> out = 0
+    print('CHANNEL-OPEN ' - out.to-str())
+}
+
+expect-forward = (pass i64) (out i64) {
+    out = pass
+    payload-opt = channel.direct-tcpip-open-payload(3, 1048576, 16384, 'db.internal', 5432, '127.0.0.1', 51000)
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-DIRECT payload failed')
+            return
+        }
+    }
+    parsed-opt = channel.parse-open(payload)
+    parsed = parsed-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-DIRECT parse failed')
+            return
+        }
+    }
+    parsed.kind == 'direct-tcpip' -> out = out
+    parsed.kind != 'direct-tcpip' -> out = 0
+    parsed.host == 'db.internal' -> out = out
+    parsed.host != 'db.internal' -> out = 0
+    parsed.port.to-i64() == 5432 -> out = out
+    parsed.port.to-i64() != 5432 -> out = 0
+    parsed.origin-host == '127.0.0.1' -> out = out
+    parsed.origin-host != '127.0.0.1' -> out = 0
+    parsed.origin-port.to-i64() == 51000 -> out = out
+    parsed.origin-port.to-i64() != 51000 -> out = 0
+    print('CHANNEL-DIRECT ' - out.to-str())
+}
+
+expect-confirm = (pass i64) (out i64) {
+    out = pass
+    payload-opt = channel.open-confirmation-payload(7, 11, 1048576, 32768)
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-CONFIRM payload failed')
+            return
+        }
+    }
+    parsed-opt = channel.parse-open-confirmation(payload)
+    parsed = parsed-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-CONFIRM parse failed')
+            return
+        }
+    }
+    parsed.recipient.to-i64() == 7 -> out = out
+    parsed.recipient.to-i64() != 7 -> out = 0
+    parsed.sender.to-i64() == 11 -> out = out
+    parsed.sender.to-i64() != 11 -> out = 0
+    parsed.window.to-i64() == 1048576 -> out = out
+    parsed.window.to-i64() != 1048576 -> out = 0
+    print('CHANNEL-CONFIRM ' - out.to-str())
+}
+
+expect-failure = (pass i64) (out i64) {
+    out = pass
+    payload-opt = channel.open-failure-payload(5, 2, 'connect failed')
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-FAILURE payload failed')
+            return
+        }
+    }
+    parsed-opt = channel.parse-open-failure(payload)
+    parsed = parsed-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-FAILURE parse failed')
+            return
+        }
+    }
+    parsed.recipient.to-i64() == 5 -> out = out
+    parsed.recipient.to-i64() != 5 -> out = 0
+    parsed.reason.to-i64() == 2 -> out = out
+    parsed.reason.to-i64() != 2 -> out = 0
+    parsed.description == 'connect failed' -> out = out
+    parsed.description != 'connect failed' -> out = 0
+    print('CHANNEL-FAILURE ' - out.to-str())
+}
+
+expect-request = (pass i64) (out i64) {
+    out = pass
+    payload-opt = channel.exec-request-payload(9, 'uname -a')
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-EXEC payload failed')
+            return
+        }
+    }
+    parsed-opt = channel.parse-request(payload)
+    parsed = parsed-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-EXEC parse failed')
+            return
+        }
+    }
+    parsed.kind == 'exec' -> out = out
+    parsed.kind != 'exec' -> out = 0
+    parsed.want-reply -> out = out
+    ! parsed.want-reply -> out = 0
+    parsed.body.len() > 4 -> out = out
+    parsed.body.len() <= 4 -> out = 0
+    status-opt = channel.parse-exit-status(parsed.body.slice(4, parsed.body.len()))
+    _ = status-opt
+    pty-opt = channel.pty-request-payload(9, 'xterm-256color', 120, 40, 0, 0)
+    pty = pty-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-PTY payload failed')
+            return
+        }
+    }
+    pty-parsed-opt = channel.parse-request(pty)
+    pty-parsed = pty-parsed-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-PTY parse failed')
+            return
+        }
+    }
+    pty-parsed.kind == 'pty-req' -> out = out
+    pty-parsed.kind != 'pty-req' -> out = 0
+    print('CHANNEL-REQUEST ' - out.to-str())
+}
+
+expect-data = (pass i64) (out i64) {
+    out = pass
+    text = 'hello channel'
+    payload-opt = channel.data-payload(4, text.to-bytes())
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-DATA payload failed')
+            return
+        }
+    }
+    data-opt, next = channel.parse-data(payload)
+    data = data-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-DATA parse failed')
+            return
+        }
+    }
+    data.to-str() == text -> out = out
+    data.to-str() != text -> out = 0
+    next == payload.len() -> out = out
+    next != payload.len() -> out = 0
+    ext-opt = channel.extended-data-payload(4, 1, 'warn'.to-bytes())
+    ext = ext-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-EXT payload failed')
+            return
+        }
+    }
+    ext-data-opt, ext-code, ext-next = channel.parse-extended-data(ext)
+    ext-data = ext-data-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-EXT parse failed')
+            return
+        }
+    }
+    ext-code == 1 -> out = out
+    ext-code != 1 -> out = 0
+    ext-data.to-str() == 'warn' -> out = out
+    ext-data.to-str() != 'warn' -> out = 0
+    ext-next == ext.len() -> out = out
+    ext-next != ext.len() -> out = 0
+    print('CHANNEL-DATA ' - out.to-str())
+}
+
+expect-status = (pass i64) (out i64) {
+    out = pass
+    body-opt = channel.exit-status-body(42)
+    body = body-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-STATUS body failed')
+            return
+        }
+    }
+    status-opt = channel.parse-exit-status(body)
+    status = status-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-STATUS parse failed')
+            return
+        }
+    }
+    status == 42 -> out = out
+    status != 42 -> out = 0
+    big-opt = channel.exit-status-body(2147483648)
+    big = big-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-STATUS big failed')
+            return
+        }
+    }
+    big-status-opt = channel.parse-exit-status(big)
+    big-status = big-status-opt: {
+        ok -> it
+
+        -> 0
+    }
+    big-status == 2147483648 -> out = out
+    big-status != 2147483648 -> out = 0
+    print('CHANNEL-STATUS ' - out.to-str())
+}
+
+expect-global = (pass i64) (out i64) {
+    out = pass
+    payload-opt = channel.tcpip-forward-payload('tcpip-forward', '127.0.0.1', 8080)
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-GLOBAL payload failed')
+            return
+        }
+    }
+    name-opt, want, body = channel.parse-global-request(payload)
+    name = name-opt: {
+        ok -> it
+
+        -> {
+            print('CHANNEL-GLOBAL parse failed')
+            return
+        }
+    }
+    name == 'tcpip-forward' -> out = out
+    name != 'tcpip-forward' -> out = 0
+    want -> out = out
+    ! want -> out = 0
+    port-opt = channel.parse-port(body.slice(body.len() - 4, body.len()))
+    port = port-opt: {
+        ok -> it
+
+        -> 0
+    }
+    port.to-i64() == 8080 -> out = out
+    port.to-i64() != 8080 -> out = 0
+    print('CHANNEL-GLOBAL ' - out.to-str())
+}
+
+expect-bounds = (pass i64) (out i64) {
+    out = pass
+    huge []byte = with-len(limits.MAX-CHANNEL-DATA + 1)
+    rejected-opt = channel.data-payload(1, huge)
+    rejected-opt: {
+        ok -> {
+            print('CHANNEL-BOUNDS oversize accepted')
+            out = 0
+        }
+
+        -> out = out
+    }
+    bad-id-opt = channel.data-payload(-1, 'x'.to-bytes())
+    bad-id-opt: {
+        ok -> {
+            print('CHANNEL-BOUNDS negative id accepted')
+            out = 0
+        }
+
+        -> out = out
+    }
+    short-opt = channel.parse-open(with-len(3))
+    short-opt: {
+        ok -> {
+            print('CHANNEL-BOUNDS short open accepted')
+            out = 0
+        }
+
+        -> out = out
+    }
+    print('CHANNEL-BOUNDS ' - out.to-str())
+}
+
+main-fn = () {
+    pass = 1
+    pass = expect-open(pass)
+    pass = expect-forward(pass)
+    pass = expect-confirm(pass)
+    pass = expect-failure(pass)
+    pass = expect-request(pass)
+    pass = expect-data(pass)
+    pass = expect-status(pass)
+    pass = expect-global(pass)
+    pass = expect-bounds(pass)
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

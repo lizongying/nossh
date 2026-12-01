@@ -1,0 +1,41 @@
+# nossh/src/ssh/tty
+
+main-fn = () {
+    pass = 1
+    name = tty.term-type()
+    name.len() > 0 -> print('TTY-TYPE ' - name)
+    name.len() == 0 -> {
+        print('TTY-TYPE failed')
+        pass = 0
+    }
+    attached = tty.is-tty(0)
+    print('TTY-ISTTY ' - attached.to-str())
+    cols, rows, sized = tty.window-size()
+    print('TTY-SIZE ' - cols.to-str() - 'x' - rows.to-str() - ' ' - sized.to-str())
+    cols > 0 -> pass = pass
+    cols <= 0 -> pass = 0
+    rows > 0 -> pass = pass
+    rows <= 0 -> pass = 0
+    raw-opt = tty.raw(0)
+    raw-opt: {
+        ok -> {
+            tty.restore-mode(it)
+            print('TTY-RAW ' - attached.to-str())
+        }
+
+        -> {
+            attached -> {
+                print('TTY-RAW failed on terminal')
+                pass = 0
+            }
+            ! attached -> print('TTY-RAW skipped (no terminal)')
+        }
+    }
+    wrote = tty.emit('')
+    wrote -> pass = pass
+    ! wrote -> pass = 0
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

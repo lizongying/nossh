@@ -1,0 +1,868 @@
+# nossh/src/ssh/auth
+# nossh/src/ssh/channel
+# nossh/src/ssh/kex
+# nossh/src/ssh/keys
+# nossh/src/ssh/known
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+
+; SSH client: transport bootstrap, host-key policy hooks, user authentication and
+; a single session channel with exec / shell / subsystem modes. All state is
+; explicit: every operation takes the current value and returns the next one.
+CLIENT-WINDOW = 2097152
+CLIENT-MAX-PACKET = 32768
+CLIENT-CHUNK = 32768
+CLIENT-WINDOW-THRESHOLD = 1048576
+CLIENT-AUTH-ATTEMPTS = 3
+CLIENT-CONNECT-TIMEOUT = 15000
+
+EVENT-DATA = 'data'
+EVENT-EXTENDED = 'extended'
+EVENT-EOF = 'eof'
+EVENT-CLOSE = 'close'
+EVENT-EXIT = 'exit'
+EVENT-IGNORE = 'ignore'
+EVENT-ERROR = 'error'
+
+ssh-client {
+    state transport
+    host str
+    port i64
+    user str
+    known-text str
+    status i64
+    last-error str
+}
+
+ssh-session {
+    state transport
+    host str
+    port i64
+    known-text str
+    local-id i64
+    remote-id i64
+    local-window i64
+    consumed i64
+    remote-window i64
+    remote-max i64
+    exit-status i64
+    has-exit bool
+    eof-in bool
+    eof-out bool
+    closed bool
+    request-ok bool
+    status i64
+    last-error str
+    output []byte
+    errors []byte
+}
+
+ssh-client {
+    leave
+}
+
+ssh-client.leave = () {
+    .state.leave()
+}
+
+client.leave = (state ssh-client) {
+    state.state.leave()
+}
+
+client.key-list = (key keys.private-key) (out []keys.private-key) {
+    out = []
+    out.push(key)
+}
+
+client.default-user = () (out str) {
+    out = os.getpwuid-name(os.getuid())
+    out.len() > 0 -> return
+    raw = os.get-env('USER')
+    value = raw: {
+        ok -> it
+
+        -> ''
+    }
+    out = value
+}
+
+client.dial = (host str, port i64, timeout-ms i64) (out ?ssh-client) {
+    out = err('client: cannot connect')
+    host.len() == 0 || host.len() > 1024 -> return
+    port < 1 || port > 65535 -> return
+    limit = timeout-ms
+    limit <= 0 -> limit = CLIENT-CONNECT-TIMEOUT
+    dial-opt = net.dial-timeout(host, port, limit)
+    connection net.conn
+    dial-opt: {
+        ok -> {
+            connection = it
+            _
+        }
+
+        -> return
+    }
+    fd = connection.fd-of()
+    _ = posix.set-nonblock(fd)
+    result ssh-client
+    result.state = transport.init(fd, true)
+    result.host = host
+    result.port = port
+    result.user = ''
+    result.known-text = ''
+    result.status = 0
+    result.last-error = ''
+    out = result
+}
+
+; Adopts an already-connected descriptor, used by ProxyJump: the peer side is a
+; direct-tcpip channel on the jump host, but the target SSH stack only needs a
+; nonblocking byte stream.
+client.adopt = (fd i32) (out ?ssh-client) {
+    out = err('client: invalid tunnel descriptor')
+    fd < 0 -> return
+    _ = posix.set-nonblock(fd)
+    result ssh-client
+    result.state = transport.init(fd, true)
+    result.host = ''
+    result.port = 0
+    result.user = ''
+    result.known-text = ''
+    result.status = 0
+    result.last-error = ''
+    out = result
+}
+
+; enforce=false completes the key exchange before the known_hosts decision so
+; the caller can prompt for an unknown host instead of failing the handshake.
+client.handshake = (state ssh-client, known-text str, enforce bool) (out ssh-client) {
+    out = state
+    out.known-text = known-text
+    out.state = kex.client-handshake-policy(out.state, out.host, out.port, known-text, enforce)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+}
+
+client.host-public = (state ssh-client) (out ?keys.public-key) {
+    out = err('client: host key unavailable')
+    state.state.host-key.len() == 0 -> return
+    out = keys.decode-public(state.state.host-key)
+}
+
+client.fingerprint = (state ssh-client) (out str) {
+    out = ''
+    public-opt = client.host-public(state)
+    public keys.public-key
+    public-opt: {
+        ok -> {
+            public = it
+            out = keys.fingerprint(public)
+            _
+        }
+
+        -> return
+    }
+}
+
+client.host-status = (state ssh-client, known-text str) (out i64) {
+    out = known.HOST-UNKNOWN
+    public-opt = client.host-public(state)
+    public keys.public-key
+    public-opt: {
+        ok -> {
+            public = it
+            out = known.status(known-text, public, state.host, state.port)
+            _
+        }
+
+        -> return
+    }
+}
+
+client.remember-host = (state ssh-client, path str) (ok bool) {
+    ok = false
+    public-opt = client.host-public(state)
+    public keys.public-key
+    public-opt: {
+        ok -> {
+            public = it
+            ok = known.append(path, public, state.host, state.port)
+            _
+        }
+
+        -> return
+    }
+}
+
+; Sends a transport packet and mirrors the resulting status onto the client.
+client.send = (state ssh-client, payload []byte) (out ssh-client) {
+    out = state
+    out.state = transport.send-packet(out.state, payload)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+}
+
+client.receive = (state ssh-client) (out ssh-client) {
+    out = state
+    out.state = transport.recv-packet(out.state)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+}
+
+client.message = (state ssh-client) (out i64) {
+    out = transport.message-type(state.state)
+}
+
+client.rekey = (state ssh-client) (out ssh-client) {
+    out = state
+    out.state = kex.client-rekey(out.state, out.host, out.port, out.known-text)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+}
+
+client.respond-rekey = (state ssh-client) (out ssh-client) {
+    out = state
+    out.state = kex.client-respond(out.state, out.host, out.port, out.known-text)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+}
+
+; Handles transport-level housekeeping that can appear between any two channel
+; packets. Returns handled=true when the packet was consumed without the caller
+; needing to look at it.
+client.housekeeping = (state ssh-client, message i64) (out ssh-client, handled bool) {
+    out = state
+    handled = false
+    message == transport.MSG-IGNORE -> handled = true
+    message == transport.MSG-DEBUG -> handled = true
+    message == transport.MSG-UNIMPLEMENTED -> handled = true
+    message == transport.MSG-KEXINIT -> {
+        out = client.respond-rekey(out)
+        handled = true
+    }
+    message == transport.MSG-GLOBAL-REQUEST -> {
+        name-opt, want-reply, body = channel.parse-global-request(out.state.payload)
+        _ = name-opt
+        _ = body
+        want-reply -> {
+            reply = channel.request-failure-payload()
+            out = client.send(out, reply)
+        }
+        handled = true
+    }
+    message == transport.MSG-DISCONNECT -> {
+        out.status = -1
+        out.last-error = 'client: server disconnected'
+        handled = true
+    }
+}
+
+; Authenticates the user, trying `none`, then each key, then the password and
+; finally keyboard-interactive (using the password as its single answer).
+client.authenticate = (state ssh-client, username str, password str, keyring []keys.private-key, allow-password bool) (out ssh-client, authenticated bool, message str) {
+    out = state
+    authenticated = false
+    message = ''
+    out.user = username
+    service-state, offered, known-methods = auth.client-service-request(out.state)
+    out.state = service-state
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+    out.status != 0 -> {
+        message = out.last-error
+        return
+    }
+    methods = offered
+    ! known-methods -> methods = []
+    none-state, none-result, none-methods = auth.client-none(out.state, username)
+    out.state = none-state
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+    none-result > 0 -> {
+        authenticated = true
+        return
+    }
+    none-result < 0 -> {
+        message = out.last-error
+        return
+    }
+    methods = none-methods
+    i <- keyring: {
+        key = i: {
+            ok -> it
+
+            -> continue
+        }
+        key.public-blob.len() == 0 -> continue
+        methods.len() > 0 && auth.has-method(methods, 'publickey') == false -> continue
+        key-state, key-result, key-methods = auth.client-publickey(out.state, username, key)
+        out.state = key-state
+        out.status = out.state.status
+        out.last-error = out.state.last-error
+        key-result > 0 -> {
+            authenticated = true
+            return
+        }
+        key-result < 0 -> {
+            message = out.last-error
+            return
+        }
+        methods = key-methods
+    }
+    ! allow-password -> {
+        message = 'client: no usable authentication method'
+        return
+    }
+    password.len() > 0 -> {
+        password-allowed = methods.len() == 0 || auth.has-method(methods, 'password')
+        password-allowed -> {
+            password-state, password-result, password-methods = auth.client-password(out.state, username, password)
+            out.state = password-state
+            out.status = out.state.status
+            out.last-error = out.state.last-error
+            password-result > 0 -> {
+                authenticated = true
+                return
+            }
+            password-result < 0 -> {
+                message = out.last-error
+                return
+            }
+            methods = password-methods
+        }
+    }
+    answers []str = []
+    password.len() > 0 -> answers.push(password)
+    kbd-allowed = (methods.len() == 0 || auth.has-method(methods, 'keyboard-interactive')) && answers.len() > 0
+    kbd-allowed -> {
+        kbd-state, kbd-result, kbd-methods = auth.client-kbd(out.state, username, answers)
+        out.state = kbd-state
+        out.status = out.state.status
+        out.last-error = out.state.last-error
+        kbd-result > 0 -> {
+            authenticated = true
+            return
+        }
+        kbd-result < 0 -> {
+            message = out.last-error
+            return
+        }
+        methods = kbd-methods
+    }
+    message = 'client: permission denied'
+}
+
+ssh-session {
+    leave
+}
+
+ssh-session.leave = () {
+    .state.leave()
+}
+
+client.leave-session = (state ssh-session) {
+    state.state.leave()
+}
+
+client.send-session = (state ssh-session, payload []byte) (out ssh-session) {
+    out = state
+    out.state = transport.send-packet(out.state, payload)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+}
+
+; Reads one packet and folds it into the session state. Output is streamed to
+; `out-fd` / `err-fd` when they are non-negative and buffered otherwise.
+client.dispatch = (state ssh-session, out-fd i32, err-fd i32) (out ssh-session, event str) {
+    out = state
+    event = EVENT-IGNORE
+    out.state = transport.recv-packet(out.state)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+    out.status != 0 -> {
+        event = EVENT-ERROR
+        return
+    }
+    message = transport.message-type(out.state)
+    message == channel.MSG-CHANNEL-DATA -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        data-opt, after = channel.parse-data(out.state.payload)
+        _ = after
+        data = data-opt: {
+            ok -> it
+
+            -> []
+        }
+        id != out.local-id || data.len() == 0 -> return
+        out = client.consume(out, data.len())
+        out-fd >= 0 -> {
+            _ = posix.write-fd(out-fd, data)
+            event = EVENT-IGNORE
+            return
+        }
+        out.output.extend(data)
+        event = EVENT-DATA
+        return
+    }
+    message == channel.MSG-CHANNEL-EXTENDED-DATA -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        data-opt, code, after = channel.parse-extended-data(out.state.payload)
+        _ = after
+        data = data-opt: {
+            ok -> it
+
+            -> []
+        }
+        id != out.local-id || data.len() == 0 -> return
+        out = client.consume(out, data.len())
+        err-fd >= 0 -> {
+            _ = posix.write-fd(err-fd, data)
+            event = EVENT-IGNORE
+            return
+        }
+        out.errors.extend(data)
+        event = EVENT-EXTENDED
+        return
+    }
+    message == channel.MSG-CHANNEL-WINDOW-ADJUST -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        amount-opt, after = channel.read-u32-at(out.state.payload, next)
+        _ = after
+        amount = amount-opt
+        id == out.local-id -> {
+            out.remote-window = limits.add-i64(out.remote-window, amount)
+            event = EVENT-IGNORE
+        }
+    }
+    message == channel.MSG-CHANNEL-EOF -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        _ = next
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        id == out.local-id -> {
+            out.eof-in = true
+            event = EVENT-EOF
+        }
+    }
+    message == channel.MSG-CHANNEL-CLOSE -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        _ = next
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        id == out.local-id -> {
+            out.closed = true
+            event = EVENT-CLOSE
+            close-opt = channel.close-payload(out.remote-id)
+            close-opt: {
+                ok -> {
+                    payload = it
+                    out = client.send-session(out, payload)
+                    _
+                }
+
+                -> _
+            }
+        }
+    }
+    message == channel.MSG-CHANNEL-REQUEST -> {
+        request-opt = channel.parse-request(out.state.payload)
+        request channel.channel-request
+        request-opt: {
+            ok -> {
+                request = it
+                _
+            }
+
+            -> return
+        }
+        request.kind == 'exit-status' -> {
+            status-opt = channel.parse-exit-status(request.body)
+            status-opt: {
+                ok -> {
+                    out.exit-status = it
+                    out.has-exit = true
+                    event = EVENT-EXIT
+                    _
+                }
+
+                -> _
+            }
+        }
+        request.kind == 'exit-signal' -> {
+            out.exit-status = 255
+            out.has-exit = true
+            event = EVENT-EXIT
+        }
+        request.want-reply -> {
+            reply-opt = channel.failure-payload(request.id.to-i64())
+            reply-opt: {
+                ok -> {
+                    payload = it
+                    out = client.send-session(out, payload)
+                    _
+                }
+
+                -> _
+            }
+        }
+    }
+    message == channel.MSG-CHANNEL-SUCCESS -> out.request-ok = true
+    message == channel.MSG-CHANNEL-FAILURE -> out.request-ok = false
+    message == transport.MSG-KEXINIT -> {
+        out.state = kex.client-respond(out.state, out.host, out.port, out.known-text)
+        out.status = out.state.status
+        out.last-error = out.state.last-error
+        event = EVENT-IGNORE
+    }
+    message == transport.MSG-GLOBAL-REQUEST -> {
+        name-opt, want-reply, body = channel.parse-global-request(out.state.payload)
+        _ = name-opt
+        _ = body
+        want-reply -> {
+            reply = channel.request-failure-payload()
+            out = client.send-session(out, reply)
+        }
+    }
+    message == transport.MSG-DISCONNECT -> {
+        out.status = -1
+        out.last-error = 'client: server disconnected'
+        out.closed = true
+        event = EVENT-ERROR
+    }
+}
+
+; Credits the peer for consumed bytes once half of the local window is used.
+client.consume = (state ssh-session, n i64) (out ssh-session) {
+    out = state
+    out.consumed = limits.add-i64(out.consumed, n)
+    out.consumed < CLIENT-WINDOW-THRESHOLD -> return
+    adjust-opt = channel.window-adjust-payload(out.remote-id, out.consumed)
+    adjust-opt: {
+        ok -> {
+            payload = it
+            out = client.send-session(out, payload)
+            out.consumed = 0
+            _
+        }
+
+        -> _
+    }
+}
+
+client.open-session = (state ssh-client) (out ?ssh-session) {
+    out = err('client: cannot open session channel')
+    payload-opt = channel.session-open-payload(0, CLIENT-WINDOW, CLIENT-MAX-PACKET)
+    payload = payload-opt: {
+        ok -> it
+
+        -> return
+    }
+    state = client.send(state, payload)
+    state.status != 0 -> {
+        out = err(state.last-error)
+        return
+    }
+    result ssh-session
+    result.state = state.state
+    result.host = state.host
+    result.port = state.port
+    result.known-text = state.known-text
+    result.local-id = 0
+    result.remote-id = 0
+    result.local-window = CLIENT-WINDOW
+    result.consumed = 0
+    result.remote-window = 0
+    result.remote-max = CLIENT-CHUNK
+    result.exit-status = 0
+    result.has-exit = false
+    result.eof-in = false
+    result.eof-out = false
+    result.closed = false
+    result.request-ok = false
+    result.status = 0
+    result.last-error = ''
+    result.output = []
+    result.errors = []
+    !! {
+        result.state = transport.recv-packet(result.state)
+        result.status = result.state.status
+        result.last-error = result.state.last-error
+        result.status != 0 -> {
+            out = err(result.last-error)
+            return
+        }
+        message = transport.message-type(result.state)
+        message == channel.MSG-CHANNEL-OPEN-CONFIRMATION -> {
+            confirm-opt = channel.parse-open-confirmation(result.state.payload)
+            confirm channel.channel-confirm
+            confirm-opt: {
+                ok -> {
+                    confirm = it
+                    _
+                }
+
+                -> {
+                    out = err('client: malformed open confirmation')
+                    return
+                }
+            }
+            result.remote-id = confirm.sender.to-i64()
+            result.remote-window = confirm.window.to-i64()
+            result.remote-max = confirm.max-packet.to-i64()
+            result.remote-max <= 0 -> result.remote-max = CLIENT-CHUNK
+            out = result
+            return
+        }
+        message == channel.MSG-CHANNEL-OPEN-FAILURE -> {
+            failure-opt = channel.parse-open-failure(result.state.payload)
+            failure channel.channel-failure
+            failure-opt: {
+                ok -> {
+                    failure = it
+                    out = err('client: channel open refused: ' - failure.description)
+                    _
+                }
+
+                -> out = err('client: channel open refused')
+            }
+            return
+        }
+        message == transport.MSG-DISCONNECT -> {
+            out = err('client: server disconnected')
+            return
+        }
+        message == transport.MSG-KEXINIT -> {
+            result.state = kex.client-respond(result.state, result.host, result.port, result.known-text)
+            result.status = result.state.status
+            result.last-error = result.state.last-error
+            result.status != 0 -> {
+                out = err(result.last-error)
+                return
+            }
+        }
+        message == transport.MSG-GLOBAL-REQUEST -> {
+            name-opt, want-reply, body = channel.parse-global-request(result.state.payload)
+            _ = name-opt
+            _ = body
+            want-reply -> {
+                reply = channel.request-failure-payload()
+                result = client.send-session(result, reply)
+            }
+        }
+    }
+}
+
+; Sends a channel request and waits for its reply when one is expected.
+client.session-request = (state ssh-session, payload []byte, want-reply bool) (out ssh-session, accepted bool) {
+    out = state
+    accepted = false
+    out = client.send-session(out, payload)
+    out.status != 0 -> return
+    ! want-reply -> {
+        accepted = true
+        return
+    }
+    !! {
+        out, event = client.dispatch(out, -1, -1)
+        event == EVENT-ERROR -> return
+        event == EVENT-CLOSE -> return
+        out.request-ok -> {
+            accepted = true
+            return
+        }
+        event == EVENT-IGNORE -> continue
+        event == EVENT-EXIT -> continue
+        accepted = false
+        return
+    }
+}
+
+client.request-pty = (state ssh-session, term str, cols i64, rows i64) (out ssh-session, accepted bool) {
+    out = state
+    accepted = false
+    payload-opt = channel.pty-request-payload(out.remote-id, term, cols, rows, 0, 0)
+    payload = payload-opt: {
+        ok -> it
+
+        -> return
+    }
+    out, accepted = client.session-request(out, payload, true)
+}
+
+client.request-exec = (state ssh-session, command str) (out ssh-session, accepted bool) {
+    out = state
+    accepted = false
+    payload-opt = channel.exec-request-payload(out.remote-id, command)
+    payload = payload-opt: {
+        ok -> it
+
+        -> return
+    }
+    out, accepted = client.session-request(out, payload, true)
+}
+
+client.request-shell = (state ssh-session) (out ssh-session, accepted bool) {
+    out = state
+    accepted = false
+    payload-opt = channel.shell-request-payload(out.remote-id)
+    payload = payload-opt: {
+        ok -> it
+
+        -> return
+    }
+    out, accepted = client.session-request(out, payload, true)
+}
+
+client.request-subsystem = (state ssh-session, name str) (out ssh-session, accepted bool) {
+    out = state
+    accepted = false
+    payload-opt = channel.subsystem-request-payload(out.remote-id, name)
+    payload = payload-opt: {
+        ok -> it
+
+        -> return
+    }
+    out, accepted = client.session-request(out, payload, true)
+}
+
+client.request-env = (state ssh-session, name str, value str) (out ssh-session, accepted bool) {
+    out = state
+    accepted = false
+    payload-opt = channel.env-request-payload(out.remote-id, name, value)
+    payload = payload-opt: {
+        ok -> it
+
+        -> return
+    }
+    out, accepted = client.session-request(out, payload, false)
+}
+
+client.resize = (state ssh-session, cols i64, rows i64) (out ssh-session) {
+    out = state
+    out.closed -> return
+    payload-opt = channel.window-change-payload(out.remote-id, cols, rows, 0, 0)
+    payload-opt: {
+        ok -> {
+            out = client.send-session(out, it)
+            _
+        }
+
+        -> _
+    }
+}
+
+; Writes channel data, respecting the peer window. Returns bytes accepted.
+client.write = (state ssh-session, data []byte) (out ssh-session, written i64) {
+    out = state
+    written = 0
+    data.len() == 0 -> return
+    out.closed -> return
+    out.eof-out -> return
+    remaining = data.len()
+    offset = 0
+    (remaining > 0 && out.remote-window > 0) {
+        chunk = remaining
+        chunk > out.remote-window -> chunk = out.remote-window
+        chunk > out.remote-max -> chunk = out.remote-max
+        chunk > CLIENT-CHUNK -> chunk = CLIENT-CHUNK
+        chunk <= 0 -> break
+        payload-opt = channel.data-payload(out.remote-id, data.slice(offset, limits.add-i64(offset, chunk)))
+        payload = payload-opt: {
+            ok -> it
+
+            -> break
+        }
+        out = client.send-session(out, payload)
+        out.status != 0 -> break
+        out.remote-window = limits.sub-i64(out.remote-window, chunk)
+        offset = limits.add-i64(offset, chunk)
+        remaining = limits.sub-i64(remaining, chunk)
+        written = offset
+    }
+}
+
+client.send-eof = (state ssh-session) (out ssh-session) {
+    out = state
+    out.eof-out -> return
+    out.eof-out = true
+    payload-opt = channel.eof-payload(out.remote-id)
+    payload-opt: {
+        ok -> {
+            out = client.send-session(out, it)
+            _
+        }
+
+        -> _
+    }
+}
+
+client.send-close = (state ssh-session) (out ssh-session) {
+    out = state
+    payload-opt = channel.close-payload(out.remote-id)
+    payload-opt: {
+        ok -> {
+            out = client.send-session(out, it)
+            _
+        }
+
+        -> _
+    }
+}
+
+; Drains the channel until the peer closes it, streaming output to the fds.
+client.drain = (state ssh-session, out-fd i32, err-fd i32, timeout-ms i64) (out ssh-session) {
+    out = state
+    deadline = limits.add-i64(time.now-ms(), timeout-ms)
+    (out.closed == false && out.status == 0) {
+        remaining = limits.sub-i64(deadline, time.now-ms())
+        remaining <= 0 -> {
+            out.last-error = 'client: session timed out'
+            out.status = -1
+            break
+        }
+        mask = posix.wait-fd(out.state.fd, posix.POLL-IN, remaining)
+        mask == 0 -> {
+            out.last-error = 'client: session timed out'
+            out.status = -1
+            break
+        }
+        mask < 0 -> {
+            out.last-error = 'client: connection closed'
+            out.status = -1
+            break
+        }
+        out, event = client.dispatch(out, out-fd, err-fd)
+        event == EVENT-ERROR -> break
+    }
+    out.status != 0 -> return
+    out.closed -> return
+    out = client.send-close(out)
+}
+
+client.exit-code = (state ssh-session) (out i64) {
+    out = 0
+    state.has-exit -> out = state.exit-status
+    ! state.has-exit -> out = 255
+}

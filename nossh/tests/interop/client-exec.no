@@ -1,0 +1,127 @@
+# nossh/src/ssh/client
+# nossh/src/ssh/known
+
+; End-to-end exec check against a local sshd. Arguments: host port key known_hosts command
+arg-value = (index i64) (out str) {
+    out = ''
+    value-opt = os.arg(index)
+    value = value-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = value
+}
+
+main-fn = () {
+    host = arg-value(1)
+    port-text = arg-value(2)
+    key-path = arg-value(3)
+    known-path = arg-value(4)
+    command = arg-value(5)
+    host.len() == 0 || port-text.len() == 0 || key-path.len() == 0 -> {
+        print('EXEC-FAILED arguments')
+        os.exit(2)
+    }
+    command.len() == 0 -> command = 'echo hello'
+    port-opt = port-text.to-i64()
+    port = port-opt: {
+        ok -> it
+
+        -> 22
+    }
+    known-text = known.read(known-path)
+    open-opt = client.dial(host, port, 15000)
+    link ssh-client
+    open-opt: {
+        ok -> {
+            link = it
+            _
+        }
+
+        -> {
+            print('EXEC-FAILED dial')
+            os.exit(3)
+        }
+    }
+    link = client.handshake(link, known-text, false)
+    link.status != 0 -> {
+        print('EXEC-FAILED handshake ' - link.last-error)
+        link.leave()
+        os.exit(4)
+    }
+    status = client.host-status(link, known-text)
+    print('EXEC-HOSTKEY ' - status.to-str() - ' ' - client.fingerprint(link))
+    status == known.HOST-CHANGED -> {
+        print('EXEC-FAILED host key changed')
+        link.leave()
+        os.exit(5)
+    }
+    status == known.HOST-UNKNOWN -> {
+        appended = client.remember-host(link, known-path)
+        print('EXEC-HOSTKEY-ADDED ' - appended.to-str())
+    }
+    key-text-opt = fs.read-str(key-path)
+    key-text = key-text-opt: {
+        ok -> it
+
+        -> ''
+    }
+    key-opt = keys.parse-private-key(key-text, '')
+    key keys.private-key
+    key-opt: {
+        ok -> {
+            key = it
+            _
+        }
+
+        -> {
+            print('EXEC-FAILED key parse')
+            link.leave()
+            os.exit(6)
+        }
+    }
+    username = client.default-user()
+    print('EXEC-USER [' - username - '] keylen=' - key.public-blob.len().to-str())
+    identities = client.key-list(key)
+    link, authenticated, message = client.authenticate(link, username, '', identities, false)
+    ! authenticated -> {
+        print('EXEC-FAILED auth ' - message)
+        key.leave()
+        link.leave()
+        os.exit(7)
+    }
+    print('EXEC-AUTH ok')
+    session-opt = client.open-session(link)
+    sess ssh-session
+    session-opt: {
+        ok -> {
+            sess = it
+            _
+        }
+
+        -> {
+            print('EXEC-FAILED session')
+            key.leave()
+            link.leave()
+            os.exit(8)
+        }
+    }
+    sess, accepted = client.request-exec(sess, command)
+    ! accepted -> {
+        print('EXEC-FAILED exec request')
+        sess.leave()
+        key.leave()
+        os.exit(9)
+    }
+    print('EXEC-REQ status=' - sess.status.to-str() - ' err=[' - sess.last-error - '] remote=' - sess.remote-id.to-str() - ' win=' - sess.remote-window.to-str())
+    sess = client.drain(sess, 1, 2, 60000)
+    print('EXEC-DRAIN status=' - sess.status.to-str() - ' err=[' - sess.last-error - '] out=' - sess.output.len().to-str() - ' closed=' - (sess.closed ? 'yes' : 'no'))
+    code = client.exit-code(sess)
+    print('EXEC-EXIT ' - code.to-str())
+    sess.leave()
+    key.leave()
+    os.exit(code)
+}
+
+main-fn()

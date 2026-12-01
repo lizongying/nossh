@@ -1,0 +1,76 @@
+# nossh/src/ssh/cli
+# nossh/src/ssh/config
+# nossh/src/ssh/known
+
+check-endpoint = (pass i64, spec str, host str, user str, port i64) (out i64) {
+    out = pass
+    endpoint = cli.parse-endpoint(spec)
+    endpoint.ok == false -> {
+        print('PROXYJUMP-ENDPOINT invalid ' - spec)
+        out = 0
+        return
+    }
+    endpoint.host == host -> out = out
+    endpoint.host != host -> {
+        print('PROXYJUMP-ENDPOINT host ' - endpoint.host)
+        out = 0
+    }
+    endpoint.user == user -> out = out
+    endpoint.user != user -> {
+        print('PROXYJUMP-ENDPOINT user ' - endpoint.user)
+        out = 0
+    }
+    endpoint.port == port -> out = out
+    endpoint.port != port -> {
+        print('PROXYJUMP-ENDPOINT port ' - endpoint.port.to-str())
+        out = 0
+    }
+}
+
+expect-endpoints = (pass i64) (out i64) {
+    out = pass
+    out = check-endpoint(out, 'jump.example', 'jump.example', '', 0)
+    out = check-endpoint(out, 'alice@jump.example:2222', 'jump.example', 'alice', 2222)
+    out = check-endpoint(out, '[::1]:2200', '::1', '', 2200)
+    multiple = cli.parse-endpoint('first,second')
+    multiple.ok == false -> out = out
+    multiple.ok -> {
+        print('PROXYJUMP-ENDPOINT multi-hop accepted')
+        out = 0
+    }
+    bad-port = cli.parse-endpoint('jump.example:bad')
+    bad-port.ok == false -> out = out
+    bad-port.ok -> {
+        print('PROXYJUMP-ENDPOINT bad port accepted')
+        out = 0
+    }
+    print('PROXYJUMP-ENDPOINTS ' - out.to-str())
+}
+
+expect-config = (pass i64) (out i64) {
+    out = pass
+    base = config.defaults()
+    base = config.apply-option(base, 'ProxyJump=alice@jump.example:2222', 'target.example')
+    base.proxy-jump == 'alice@jump.example:2222' -> out = out
+    base.proxy-jump != 'alice@jump.example:2222' -> {
+        print('PROXYJUMP-CONFIG ' - base.proxy-jump)
+        out = 0
+    }
+    off = config.apply-option(base, 'ProxyJump=none', 'target.example')
+    off.proxy-jump == '' -> out = out
+    off.proxy-jump != '' -> {
+        print('PROXYJUMP-CONFIG none ' - off.proxy-jump)
+        out = 0
+    }
+    print('PROXYJUMP-CONFIG ' - out.to-str())
+}
+
+main-fn = () {
+    pass = 1
+    pass = expect-endpoints(pass)
+    pass = expect-config(pass)
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

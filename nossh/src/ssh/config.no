@@ -1,0 +1,423 @@
+# nossh/src/ssh/known
+# nossh/src/ssh/limits
+
+; OpenSSH client configuration (`~/.ssh/config`) parsing plus `-o Key=Value`
+; overrides. Semantics follow ssh_config(5): options apply to the first Host
+; block whose patterns match, and the first value seen for an option wins.
+CFG-DEFAULT-PORT = 22
+CFG-DEFAULT-TIMEOUT = 15
+CFG-INCLUDE-DEPTH = 3
+
+ssh-config {
+    host-name str
+    port i64
+    user str
+    identity-files []str
+    identities-only bool
+    strict str
+    known-hosts str
+    connect-timeout i64
+    server-alive i64
+    proxy-jump str
+    request-tty str
+    compression bool
+    batch-mode bool
+    password-auth bool
+    preferred-auth str
+    log-level str
+}
+
+config.defaults = () (out ssh-config) {
+    out.host-name = ''
+    out.port = CFG-DEFAULT-PORT
+    out.user = ''
+    out.identity-files = []
+    out.identities-only = false
+    out.strict = known.STRICT-ASK
+    out.known-hosts = known.default-path()
+    out.connect-timeout = CFG-DEFAULT-TIMEOUT
+    out.server-alive = 0
+    out.proxy-jump = ''
+    out.request-tty = 'auto'
+    out.compression = false
+    out.batch-mode = false
+    out.password-auth = true
+    out.preferred-auth = ''
+    out.log-level = 'info'
+}
+
+config.home = () (out str) {
+    raw = os.get-env('HOME')
+    out = raw: {
+        ok -> it
+
+        -> ''
+    }
+}
+
+config.expand-home = (path str) (out str) {
+    out = path
+    path.len() == 0 -> return
+    home = config.home()
+    home.len() == 0 -> return
+    path.starts-with('~/') -> out = home - path.slice(1, path.len())
+    path == '~' -> out = home
+}
+
+config.push-text = (data []byte, text str) {
+    raw = text.to-bytes()
+    i <- [0..raw.len()): {
+        value = raw[i]: {
+            ok -> data.push(it)
+
+            -> continue
+        }
+    }
+}
+
+config.expand-tokens = (template str, host str, port i64, user str) (out str) {
+    out = template
+    template.len() == 0 -> return
+    template.contains('%') == false -> return
+    home = config.home()
+    result []byte = with-cap(limits.add-i64(template.len(), 32))
+    index = 0
+    length = template.len()
+    (index < length) {
+        current = template.slice(index, limits.add-i64(index, 1))
+        next = limits.add-i64(index, 1)
+        current != '%' -> {
+            config.push-text(result, current)
+            index = next
+            continue
+        }
+        next >= length -> {
+            result.push(37)
+            index = next
+            continue
+        }
+        token = template.slice(next, limits.add-i64(next, 1))
+        index = limits.add-i64(next, 1)
+        token == 'h' -> config.push-text(result, host)
+        token == 'p' -> config.push-text(result, port.to-str())
+        token == 'r' -> config.push-text(result, user)
+        token == 'd' -> config.push-text(result, home)
+        token == '%' -> result.push(37)
+        token != 'h' && token != 'p' && token != 'r' && token != 'd' && token != '%' -> {
+            result.push(37)
+            index = next
+        }
+    }
+    converted = result.to-str()
+    text = converted: {
+        ok -> it
+
+        -> ''
+    }
+    out = text
+}
+
+config.char-at = (text str, index i64) (out i64) {
+    out = -1
+    index < 0 || index >= text.len() -> return
+    value = text.byte(index): {
+        ok -> it.to-i64()
+
+        -> -1
+    }
+    out = value
+}
+
+config.match-at = (pattern str, text str, start i64) (yes bool) {
+    yes = false
+    plen = pattern.len()
+    tlen = text.len()
+    start < 0 || limits.add-i64(start, plen) > tlen -> return
+    i <- [0..plen): {
+        pc = config.char-at(pattern, i)
+        tc = config.char-at(text, limits.add-i64(start, i))
+        pc == 63 -> continue
+        pc != tc -> return
+    }
+    yes = true
+}
+
+config.find-from = (pattern str, text str, from i64) (out i64) {
+    out = -1
+    plen = pattern.len()
+    tlen = text.len()
+    from < 0 -> return
+    i = from
+    (limits.add-i64(i, plen) <= tlen) {
+        config.match-at(pattern, text, i) -> {
+            out = i
+            return
+        }
+        i = limits.add-i64(i, 1)
+    }
+}
+
+config.glob-match = (pattern str, text str) (yes bool) {
+    yes = false
+    star = pattern.index('*')
+    star < 0 -> {
+        yes = pattern.len() == text.len() && config.match-at(pattern, text, 0)
+        return
+    }
+    parts = pattern.split('*')
+    count = parts.len()
+    count == 0 -> return
+    first = parts[0]: {
+        ok -> it
+
+        -> return
+    }
+    config.match-at(first, text, 0) == false -> return
+    pos = first.len()
+    index = 1
+    !! {
+        index >= limits.sub-i64(count, 1) -> break
+        segment = parts[index]: {
+            ok -> it
+
+            -> break
+        }
+        segment.len() == 0 -> {
+            index = limits.add-i64(index, 1)
+            continue
+        }
+        found = config.find-from(segment, text, pos)
+        found < 0 -> break
+        pos = limits.add-i64(found, segment.len())
+        index = limits.add-i64(index, 1)
+    }
+    index < limits.sub-i64(count, 1) -> return
+    pattern.ends-with('*') -> {
+        yes = true
+        return
+    }
+    last = parts[limits.sub-i64(count, 1)]: {
+        ok -> it
+
+        -> return
+    }
+    tail = limits.sub-i64(text.len(), last.len())
+    tail < pos -> return
+    yes = config.match-at(last, text, tail)
+}
+
+config.host-matches = (patterns str, host str) (yes bool) {
+    yes = false
+    host.len() == 0 -> return
+    names = patterns.fields()
+    i <- names: {
+        name = i: {
+            ok -> it
+
+            -> continue
+        }
+        ! name.starts-with('!') -> continue
+        negated = name.slice(1, name.len())
+        config.glob-match(negated, host) -> return
+    }
+    i <- names: {
+        name = i: {
+            ok -> it
+
+            -> continue
+        }
+        name.starts-with('!') -> continue
+        config.glob-match(name, host) -> {
+            yes = true
+            return
+        }
+    }
+}
+
+config.join-fields = (fields []str, from i64) (out str) {
+    out = ''
+    i = from
+    (i < fields.len()) {
+        part = fields[i]: {
+            ok -> it
+
+            -> ''
+        }
+        out.len() == 0 -> {
+            out = part
+            i = limits.add-i64(i, 1)
+            continue
+        }
+        out = out - ' ' - part
+        i = limits.add-i64(i, 1)
+    }
+}
+
+config.seen = (keys []str, keyword str) (yes bool) {
+    yes = false
+    i <- keys: {
+        key = i: {
+            ok -> it
+
+            -> continue
+        }
+        key == keyword -> {
+            yes = true
+            return
+        }
+    }
+}
+
+config.to-bool = (value str) (out bool) {
+    out = false
+    text = value.trim().to-lower()
+    out = text == 'yes' || text == 'true' || text == 'on' || text == '1'
+}
+
+config.to-int = (value str, fallback i64) (out i64) {
+    out = fallback
+    parsed = value.trim().to-i64()
+    parsed: {
+        ok -> out = it
+
+        -> _
+    }
+}
+
+; Applies one keyword/value pair unless the keyword was already set by an
+; earlier (higher priority) block.
+config.apply = (state ssh-config, seen []str, keyword str, value str, host str, port i64, user str) (out ssh-config, out-seen []str) {
+    out = state
+    out-seen = seen
+    config.seen(seen, keyword) -> return
+    applied = true
+    keyword == 'hostname' -> out.host-name = config.expand-tokens(value, host, port, user)
+    keyword == 'port' -> out.port = config.to-int(value, CFG-DEFAULT-PORT)
+    keyword == 'user' -> out.user = config.expand-tokens(value, host, port, user)
+    keyword == 'identityfile' -> {
+        path = config.expand-home(config.expand-tokens(value, host, port, user))
+        out.identity-files.push(path)
+    }
+    keyword == 'identitiesonly' -> out.identities-only = config.to-bool(value)
+    keyword == 'stricthostkeychecking' -> {
+        lowered = value.trim().to-lower()
+        lowered == 'accept-new' -> out.strict = known.STRICT-ACCEPT-NEW
+        lowered != 'accept-new' -> {
+            out.strict = known.STRICT-YES
+            config.to-bool(lowered) == false && lowered != 'no' -> out.strict = known.STRICT-ASK
+            lowered == 'no' || lowered == 'off' || lowered == 'false' -> out.strict = known.STRICT-NO
+            lowered == 'ask' -> out.strict = known.STRICT-ASK
+        }
+    }
+    keyword == 'userknownhostsfile' -> {
+        lowered = value.trim().to-lower()
+        lowered == 'none' -> out.known-hosts = ''
+        lowered != 'none' -> out.known-hosts = config.expand-home(config.expand-tokens(value, host, port, user))
+    }
+    keyword == 'connecttimeout' -> out.connect-timeout = config.to-int(value, CFG-DEFAULT-TIMEOUT)
+    keyword == 'serveraliveinterval' -> out.server-alive = config.to-int(value, 0)
+    keyword == 'proxyjump' -> {
+        lowered = value.trim().to-lower()
+        lowered == 'none' -> out.proxy-jump = ''
+        lowered != 'none' -> out.proxy-jump = value.trim()
+    }
+    keyword == 'requesttty' -> out.request-tty = value.trim().to-lower()
+    keyword == 'compression' -> out.compression = config.to-bool(value)
+    keyword == 'batchmode' -> out.batch-mode = config.to-bool(value)
+    keyword == 'passwordauthentication' -> out.password-auth = config.to-bool(value)
+    keyword == 'preferredauthentications' -> out.preferred-auth = value.trim()
+    keyword == 'loglevel' -> out.log-level = value.trim().to-lower()
+    keyword == 'host' || keyword == 'match' || keyword == 'include' -> applied = false
+    applied -> out-seen.push(keyword)
+}
+
+config.parse-depth = (text str, target str, base ssh-config, depth i64) (out ssh-config) {
+    out = base
+    text.len() == 0 -> return
+    depth > CFG-INCLUDE-DEPTH -> return
+    seen []str = []
+    active = false
+    lines = text.lines()
+    line-index <- lines: {
+        line-opt = line-index: {
+            ok -> it
+
+            -> continue
+        }
+        line = line-opt.trim()
+        line.len() == 0 -> continue
+        line.starts-with('#') -> continue
+        fields = line.fields()
+        fields.len() == 0 -> continue
+        keyword-opt = fields[0]: {
+            ok -> it.to-lower()
+
+            -> continue
+        }
+        keyword = keyword-opt
+        keyword == 'host' -> {
+            active = config.host-matches(config.join-fields(fields, 1), target)
+            continue
+        }
+        keyword == 'match' -> {
+            active = false
+            continue
+        }
+        keyword == 'include' -> {
+            active -> {
+                path = config.expand-home(config.expand-tokens(config.join-fields(fields, 1), target, out.port, out.user))
+                included = known.read(path)
+                included.len() > 0 -> out = config.parse-depth(included, target, out, limits.add-i64(depth, 1))
+            }
+            continue
+        }
+        ! active -> continue
+        value = config.join-fields(fields, 1)
+        out, seen = config.apply(out, seen, keyword, value, target, out.port, out.user)
+    }
+}
+
+config.parse = (text str, target str) (out ssh-config) {
+    base = config.defaults()
+    out = config.parse-depth(text, target, base, 0)
+}
+
+config.load = (path str, target str) (out ssh-config) {
+    out = config.defaults()
+    text = known.read(path)
+    text.len() == 0 -> return
+    out = config.parse(text, target)
+}
+
+; Applies `-o Key=Value` overrides after the config file.
+config.apply-option = (state ssh-config, option str, host str) (out ssh-config) {
+    out = state
+    trimmed = option.trim()
+    trimmed.len() == 0 -> return
+    separator = trimmed.index('=')
+    separator < 0 -> return
+    keyword = trimmed.slice(0, separator).trim().to-lower()
+    value = trimmed.slice(limits.add-i64(separator, 1), trimmed.len()).trim()
+    seen []str = []
+    out, seen = config.apply(out, seen, keyword, value, host, out.port, out.user)
+}
+
+config.default-identity-files = () (out []str) {
+    out = []
+    home = config.home()
+    home.len() == 0 -> return
+    candidates = [
+        '/.ssh/id_ed25519',
+        '/.ssh/id_ecdsa',
+        '/.ssh/id_rsa',
+    ]
+    i <- candidates: {
+        name = i: {
+            ok -> it
+
+            -> continue
+        }
+        path = home - name
+        fs.is-file(path) -> out.push(path)
+    }
+}

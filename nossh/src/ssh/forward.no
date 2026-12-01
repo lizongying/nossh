@@ -1,0 +1,1189 @@
+# nossh/src/ssh/channel
+# nossh/src/ssh/client
+# nossh/src/ssh/keys
+# nossh/src/ssh/kex
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+# nossh/src/ssh/transport
+# nossh/src/ssh/tty
+
+; Multiplexing event loop for one SSH connection: optional interactive/exec
+; session plus local (-L), remote (-R) and dynamic SOCKS (-D) port forwarding.
+; Channel tables are slices rebuilt on mutation, matching the rest of the stack.
+MUX-WINDOW = 1048576
+MUX-MAX-PACKET = 32768
+MUX-CHUNK = 32768
+MUX-WINDOW-THRESHOLD = 524288
+MUX-IDLE-MS = 1000
+MUX-LISTEN-KIND-LOCAL = 'local'
+MUX-LISTEN-KIND-SOCKS = 'socks'
+
+mux-channel {
+    id i64
+    remote-id i64
+    fd i32
+    window i64
+    max i64
+    consumed i64
+    eof-out bool
+    connected bool
+}
+
+mux-remote {
+    bind str
+    port i64
+    host str
+    target-port i64
+}
+
+mux-listener {
+    fd i64
+    kind str
+    host str
+    port i64
+}
+
+mux {
+    state transport
+    host str
+    port i64
+    known-text str
+    session-id i64
+    session-remote i64
+    session-window i64
+    session-max i64
+    session-consumed i64
+    session-active bool
+    session-eof-out bool
+    session-closed bool
+    exit-status i64
+    has-exit bool
+    stdin-open bool
+    tty bool
+    tty-cols i64
+    tty-rows i64
+    next-id i64
+    channels []mux-channel
+    listeners []mux-listener
+    remotes []mux-remote
+    status i64
+    last-error str
+}
+
+forward.new = (state transport, host str, port i64, known-text str) (out mux) {
+    out.state = state
+    out.host = host
+    out.port = port
+    out.known-text = known-text
+    out.session-id = -1
+    out.session-remote = 0
+    out.session-window = 0
+    out.session-max = MUX-CHUNK
+    out.session-consumed = 0
+    out.session-active = false
+    out.session-eof-out = false
+    out.session-closed = false
+    out.exit-status = 0
+    out.has-exit = false
+    out.stdin-open = false
+    out.tty = false
+    out.tty-cols = 0
+    out.tty-rows = 0
+    out.next-id = 1
+    out.channels = []
+    out.listeners = []
+    out.remotes = []
+    out.status = 0
+    out.last-error = ''
+}
+
+forward.leave = (state mux) {
+    i <- state.channels: {
+        open-item = i: {
+            ok -> it
+
+            -> continue
+        }
+        posix.close-fd(open-item.fd)
+    }
+    i <- state.listeners: {
+        listen-item = i: {
+            ok -> it
+
+            -> continue
+        }
+        posix.close-fd(listen-item.fd)
+    }
+    state.state.leave()
+}
+
+; Adopts an already-opened session channel into the multiplexer.
+forward.attach-session = (state mux, sess ssh-session) (out mux) {
+    out = state
+    out.state = sess.state
+    out.session-id = sess.local-id
+    out.session-remote = sess.remote-id
+    out.session-window = sess.remote-window
+    out.session-max = sess.remote-max
+    out.session-consumed = sess.consumed
+    out.session-active = true
+    out.session-closed = sess.closed
+    out.exit-status = sess.exit-status
+    out.has-exit = sess.has-exit
+    out.stdin-open = true
+}
+
+; Forwards terminal resizes while an interactive session is attached.
+forward.track-window = (state mux) (out mux) {
+    out = state
+    ! out.session-active -> return
+    ! out.tty -> return
+    cols, rows, sized = tty.size-of(0)
+    ! sized -> return
+    cols == out.tty-cols && rows == out.tty-rows -> return
+    out.tty-cols = cols
+    out.tty-rows = rows
+    payload-opt = channel.window-change-payload(out.session-remote, cols, rows, 0, 0)
+    payload-opt: {
+        ok -> out = forward.send(out, it)
+
+        -> _
+    }
+}
+
+forward.send = (state mux, payload []byte) (out mux) {
+    out = state
+    out.state = transport.send-packet(out.state, payload)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+}
+
+forward.channel-index = (state mux, id i64) (out i64) {
+    out = -1
+    i <- [0..state.channels.len()): {
+        item = state.channels[i]: {
+            ok -> it
+
+            -> continue
+        }
+        item.id == id -> {
+            out = i
+            return
+        }
+    }
+}
+
+forward.add-channel = (state mux, channel mux-channel) (out mux) {
+    out = state
+    out.channels.push(channel)
+}
+
+forward.update-channel = (state mux, index i64, channel mux-channel) (out mux) {
+    out = state
+    index < 0 || index >= state.channels.len() -> return
+    rebuilt []mux-channel = with-cap(state.channels.len())
+    i <- [0..state.channels.len()): {
+        item = state.channels[i]: {
+            ok -> it
+
+            -> continue
+        }
+        i == index -> rebuilt.push(channel)
+        i != index -> rebuilt.push(item)
+    }
+    out.channels = rebuilt
+}
+
+forward.drop-channel = (state mux, index i64) (out mux) {
+    out = state
+    index < 0 || index >= state.channels.len() -> return
+    rebuilt []mux-channel = with-cap(state.channels.len())
+    i <- [0..state.channels.len()): {
+        item = state.channels[i]: {
+            ok -> it
+
+            -> continue
+        }
+        i != index -> rebuilt.push(item)
+    }
+    out.channels = rebuilt
+}
+
+forward.close-channel = (state mux, index i64) (out mux) {
+    out = state
+    index < 0 || index >= state.channels.len() -> return
+    item = state.channels[index]: {
+        ok -> it
+
+        -> return
+    }
+    posix.close-fd(item.fd)
+    payload-opt = channel.close-payload(item.remote-id)
+    payload-opt: {
+        ok -> out = forward.send(out, it)
+
+        -> _
+    }
+    out = forward.drop-channel(out, index)
+}
+
+forward.add-remote = (state mux, bind str, port i64, host str, target-port i64) (out mux) {
+    out = state
+    entry mux-remote
+    entry.bind = bind
+    entry.port = port
+    entry.host = host
+    entry.target-port = target-port
+    out.remotes.push(entry)
+}
+
+forward.remote-target = (state mux, bind str, port i64) (out i64) {
+    out = -1
+    i <- [0..state.remotes.len()): {
+        item = state.remotes[i]: {
+            ok -> it
+
+            -> continue
+        }
+        item.port == port && item.bind == bind -> {
+            out = i
+            return
+        }
+    }
+}
+
+forward.add-listener = (state mux, listener mux-listener) (out mux) {
+    out = state
+    out.listeners.push(listener)
+}
+
+forward.take-id = (state mux) (out mux, id i64) {
+    out = state
+    id = out.next-id
+    out.next-id = limits.add-i64(out.next-id, 1)
+    out.next-id >= 4294967295 -> out.next-id = 1
+}
+
+; Local forwarding: listen on bind:port and open direct-tcpip channels per client.
+forward.listen-local = (state mux, bind str, port i64) (out mux) {
+    out = state
+    listen-opt = net.listen-on(bind, port)
+    listener net.listener
+    listen-opt: {
+        ok -> {
+            listener = it
+            _
+        }
+
+        -> {
+            out.status = -1
+            out.last-error = 'mux: cannot listen on ' - bind - ':' - port.to-str()
+            return
+        }
+    }
+    entry mux-listener
+    entry.fd = listener.fd-of()
+    entry.kind = MUX-LISTEN-KIND-LOCAL
+    entry.host = bind
+    entry.port = port
+    out = forward.add-listener(out, entry)
+}
+
+forward.listen-socks = (state mux, bind str, port i64) (out mux) {
+    out = state
+    listen-opt = net.listen-on(bind, port)
+    listener net.listener
+    listen-opt: {
+        ok -> {
+            listener = it
+            _
+        }
+
+        -> {
+            out.status = -1
+            out.last-error = 'mux: cannot listen on ' - bind - ':' - port.to-str()
+            return
+        }
+    }
+    entry mux-listener
+    entry.fd = listener.fd-of()
+    entry.kind = MUX-LISTEN-KIND-SOCKS
+    entry.host = bind
+    entry.port = port
+    out = forward.add-listener(out, entry)
+}
+
+; Remote forwarding: ask the server to listen and forward connections back.
+forward.request-remote = (state mux, bind str, port i64) (out mux, assigned-port i64) {
+    out = state
+    assigned-port = -1
+    payload-opt = channel.tcpip-forward-payload('tcpip-forward', bind, port)
+    payload = payload-opt: {
+        ok -> it
+
+        -> return
+    }
+    out = forward.send(out, payload)
+    out.status != 0 -> return
+    !! {
+        out.state = transport.recv-packet(out.state)
+        out.status = out.state.status
+        out.last-error = out.state.last-error
+        out.status != 0 -> return
+        message = transport.message-type(out.state)
+        message == channel.MSG-REQUEST-SUCCESS -> {
+            body []byte = with-cap(out.state.payload.len())
+            out.state.payload.len() > 1 -> body.extend(out.state.payload.slice(1, out.state.payload.len()))
+            assigned-port = port
+            body.len() == 4 -> {
+                port-opt = channel.parse-port(body)
+                port-opt: {
+                    ok -> assigned-port = it.to-i64()
+
+                    -> _
+                }
+            }
+            return
+        }
+        message == channel.MSG-REQUEST-FAILURE -> {
+            out.status = -1
+            out.last-error = 'mux: remote forwarding refused'
+            return
+        }
+        message == transport.MSG-KEXINIT -> {
+            out.state = kex.client-respond(out.state, out.host, out.port, out.known-text)
+            out.status = out.state.status
+            out.last-error = out.state.last-error
+            out.status != 0 -> return
+        }
+        message == transport.MSG-GLOBAL-REQUEST -> {
+            name-opt, want-reply, body = channel.parse-global-request(out.state.payload)
+            _ = name-opt
+            _ = body
+            want-reply -> {
+                reply = channel.request-failure-payload()
+                out = forward.send(out, reply)
+            }
+        }
+    }
+}
+
+forward.cancel-remote = (state mux, bind str, port i64) (out mux) {
+    out = state
+    payload-opt = channel.tcpip-forward-payload('cancel-tcpip-forward', bind, port)
+    payload-opt: {
+        ok -> {
+            out = forward.send(out, it)
+            _
+        }
+
+        -> _
+    }
+}
+
+; Opens a direct-tcpip channel for a freshly accepted local connection.
+forward.open-direct = (state mux, fd i32, host str, port i64) (out mux) {
+    out = state
+    out, id = forward.take-id(out)
+    payload-opt = channel.direct-tcpip-open-payload(id, MUX-WINDOW, MUX-MAX-PACKET, host, port, '127.0.0.1', 0)
+    payload = payload-opt: {
+        ok -> it
+
+        -> {
+            posix.close-fd(fd)
+            return
+        }
+    }
+    entry mux-channel
+    entry.id = id
+    entry.remote-id = 0
+    entry.fd = fd
+    entry.window = 0
+    entry.max = MUX-CHUNK
+    entry.consumed = 0
+    entry.eof-out = false
+    entry.connected = false
+    out = forward.add-channel(out, entry)
+    out = forward.send(out, payload)
+    out.status != 0 -> {
+        out.last-error = 'mux: direct-tcpip open failed'
+    }
+}
+
+forward.socks-handshake = (state mux, fd i32) (out mux, ok bool) {
+    out = state
+    ok = false
+    greeting-opt = posix.read-exact(fd, 2, 5000)
+    greeting = greeting-opt: {
+        ok -> it
+
+        -> return
+    }
+    version = greeting[0]: {
+        ok -> it.to-i64()
+
+        -> 0
+    }
+    count = greeting[1]: {
+        ok -> it.to-i64()
+
+        -> 0
+    }
+    version != 5 || count < 1 || count > 16 -> return
+    methods-opt = posix.read-exact(fd, count, 5000)
+    _ = methods-opt
+    reply []byte = with-cap(2)
+    reply.push(5)
+    reply.push(0)
+    posix.write-fd(fd, reply) -> ok = ok
+    request-opt = posix.read-exact(fd, 4, 5000)
+    request = request-opt: {
+        ok -> it
+
+        -> return
+    }
+    command = request[1]: {
+        ok -> it.to-i64()
+
+        -> 0
+    }
+    address-type = request[3]: {
+        ok -> it.to-i64()
+
+        -> 0
+    }
+    command != 1 -> return
+    target-host = ''
+    address-type == 1 -> {
+        raw-opt = posix.read-exact(fd, 4, 5000)
+        raw = raw-opt: {
+            ok -> it
+
+            -> return
+        }
+        first = raw[0]: {
+            ok -> it.to-i64()
+
+            -> 0
+        }
+        second = raw[1]: {
+            ok -> it.to-i64()
+
+            -> 0
+        }
+        third = raw[2]: {
+            ok -> it.to-i64()
+
+            -> 0
+        }
+        fourth = raw[3]: {
+            ok -> it.to-i64()
+
+            -> 0
+        }
+        target-host = first.to-str() - '.' - second.to-str() - '.' - third.to-str() - '.' - fourth.to-str()
+    }
+    address-type == 3 -> {
+        size-opt = posix.read-exact(fd, 1, 5000)
+        size-bytes = size-opt: {
+            ok -> it
+
+            -> return
+        }
+        size = size-bytes[0]: {
+            ok -> it.to-i64()
+
+            -> 0
+        }
+        size < 1 || size > 255 -> return
+        name-opt = posix.read-exact(fd, size, 5000)
+        name = name-opt: {
+            ok -> it
+
+            -> return
+        }
+        target-host = name.to-str()
+    }
+    target-host.len() == 0 -> return
+    port-opt = posix.read-exact(fd, 2, 5000)
+    port-bytes = port-opt: {
+        ok -> it
+
+        -> return
+    }
+    high = port-bytes[0]: {
+        ok -> it.to-i64()
+
+        -> 0
+    }
+    low = port-bytes[1]: {
+        ok -> it.to-i64()
+
+        -> 0
+    }
+    target-port = limits.add-i64(limits.mul-i64(high, 256), low)
+    target-port < 1 || target-port > 65535 -> return
+    success []byte = with-cap(10)
+    success.push(5)
+    success.push(0)
+    success.push(0)
+    success.push(1)
+    success.push(0)
+    success.push(0)
+    success.push(0)
+    success.push(0)
+    success.push(0)
+    success.push(0)
+    _ = posix.write-fd(fd, success)
+    out = forward.open-direct(out, fd, target-host, target-port)
+    ok = out.status == 0
+}
+
+; Server-initiated forwarded-tcpip channel: connect to the local target.
+forward.accept-forwarded = (state mux, open channel.channel-open) (out mux) {
+    out = state
+    target-host = open.host
+    target-port = open.port.to-i64()
+    index = forward.remote-target(out, open.host, target-port)
+    index >= 0 -> {
+        mapping = out.remotes[index]: {
+            ok -> it
+
+            -> return
+        }
+        target-host = mapping.host
+        target-port = mapping.target-port
+    }
+    dial-opt = net.dial-timeout(target-host, target-port, 5000)
+    connection net.conn
+    dial-opt: {
+        ok -> {
+            connection = it
+            _
+        }
+
+        -> {
+            failure-opt = channel.open-failure-payload(open.sender.to-i64(), channel.OPEN-CONNECT-FAILED, 'connect failed')
+            failure-opt: {
+                ok -> out = forward.send(out, it)
+
+                -> _
+            }
+            return
+        }
+    }
+    out, id = forward.take-id(out)
+    fd = connection.fd-of()
+    _ = posix.set-nonblock(fd)
+    confirm-opt = channel.open-confirmation-payload(open.sender.to-i64(), id, MUX-WINDOW, MUX-MAX-PACKET)
+    confirm = confirm-opt: {
+        ok -> it
+
+        -> {
+            posix.close-fd(fd)
+            return
+        }
+    }
+    entry mux-channel
+    entry.id = id
+    entry.remote-id = open.sender.to-i64()
+    entry.fd = fd
+    entry.window = open.window.to-i64()
+    entry.max = open.max-packet.to-i64()
+    entry.max <= 0 -> entry.max = MUX-CHUNK
+    entry.consumed = 0
+    entry.eof-out = false
+    entry.connected = true
+    out = forward.add-channel(out, entry)
+    out = forward.send(out, confirm)
+}
+
+forward.handle-channel-data = (state mux, id i64, data []byte, out-fd i32, err-fd i32, extended bool) (out mux) {
+    out = state
+    data.len() == 0 -> return
+    id == out.session-id && out.session-active -> {
+        out.session-consumed = limits.add-i64(out.session-consumed, data.len())
+        target = out-fd
+        extended -> target = err-fd
+        target >= 0 -> {
+            _ = posix.write-fd(target, data)
+            out = forward.credit-session(out)
+            return
+        }
+        out = forward.credit-session(out)
+        return
+    }
+    index = forward.channel-index(out, id)
+    index < 0 -> return
+    item = out.channels[index]: {
+        ok -> it
+
+        -> return
+    }
+    written = posix.write-fd(out.channels[index].fd, data)
+    _ = written
+    item.consumed = limits.add-i64(item.consumed, data.len())
+    item.consumed >= MUX-WINDOW-THRESHOLD -> {
+        adjust-opt = channel.window-adjust-payload(item.remote-id, item.consumed)
+        adjust-opt: {
+            ok -> {
+                out = forward.send(out, it)
+                item.consumed = 0
+                _
+            }
+
+            -> _
+        }
+    }
+    out = forward.update-channel(out, index, item)
+}
+
+forward.credit-session = (state mux) (out mux) {
+    out = state
+    out.session-consumed < MUX-WINDOW-THRESHOLD -> return
+    adjust-opt = channel.window-adjust-payload(out.session-remote, out.session-consumed)
+    adjust-opt: {
+        ok -> {
+            out = forward.send(out, it)
+            out.session-consumed = 0
+            _
+        }
+
+        -> _
+    }
+}
+
+forward.dispatch = (state mux, out-fd i32, err-fd i32) (out mux, event str) {
+    out = state
+    event = 'ignore'
+    out.state = transport.recv-packet(out.state)
+    out.status = out.state.status
+    out.last-error = out.state.last-error
+    out.status != 0 -> {
+        event = 'error'
+        return
+    }
+    message = transport.message-type(out.state)
+    message == channel.MSG-CHANNEL-OPEN -> {
+        open-opt = channel.parse-open(out.state.payload)
+        open channel.channel-open
+        open-opt: {
+            ok -> {
+                open = it
+                _
+            }
+
+            -> return
+        }
+        open.kind == 'forwarded-tcpip' -> {
+            out = forward.accept-forwarded(out, open)
+            return
+        }
+        failure-opt = channel.open-failure-payload(open.sender.to-i64(), channel.OPEN-UNKNOWN-CHANNEL-TYPE, 'unsupported channel type')
+        failure-opt: {
+            ok -> out = forward.send(out, it)
+
+            -> _
+        }
+    }
+    message == channel.MSG-CHANNEL-OPEN-CONFIRMATION -> {
+        confirm-opt = channel.parse-open-confirmation(out.state.payload)
+        confirm channel.channel-confirm
+        confirm-opt: {
+            ok -> {
+                confirm = it
+                _
+            }
+
+            -> return
+        }
+        id = confirm.recipient.to-i64()
+        index = forward.channel-index(out, id)
+        index < 0 -> {
+            close-opt = channel.close-payload(id)
+            close-opt: {
+                ok -> out = forward.send(out, it)
+
+                -> _
+            }
+            return
+        }
+        item = out.channels[index]: {
+            ok -> it
+
+            -> return
+        }
+        item.connected = true
+        item.remote-id = confirm.sender.to-i64()
+        item.window = confirm.window.to-i64()
+        item.max = confirm.max-packet.to-i64()
+        item.max <= 0 -> item.max = MUX-CHUNK
+        out = forward.update-channel(out, index, item)
+    }
+    message == channel.MSG-CHANNEL-OPEN-FAILURE -> {
+        failure-opt = channel.parse-open-failure(out.state.payload)
+        failure channel.channel-failure
+        failure-opt: {
+            ok -> {
+                failure = it
+                _
+            }
+
+            -> return
+        }
+        index = forward.channel-index(out, failure.recipient.to-i64())
+        index < 0 -> return
+        out = forward.close-channel(out, index)
+    }
+    message == channel.MSG-CHANNEL-DATA -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        _ = next
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        data-opt, after = channel.parse-data(out.state.payload)
+        _ = after
+        data = data-opt: {
+            ok -> it
+
+            -> []
+        }
+        out = forward.handle-channel-data(out, id, data, out-fd, err-fd, false)
+    }
+    message == channel.MSG-CHANNEL-EXTENDED-DATA -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        _ = next
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        data-opt, code, after = channel.parse-extended-data(out.state.payload)
+        _ = code
+        _ = after
+        data = data-opt: {
+            ok -> it
+
+            -> []
+        }
+        out = forward.handle-channel-data(out, id, data, out-fd, err-fd, true)
+    }
+    message == channel.MSG-CHANNEL-WINDOW-ADJUST -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        amount-opt, after = channel.read-u32-at(out.state.payload, next)
+        _ = after
+        amount = amount-opt
+        id == out.session-id -> {
+            out.session-window = limits.add-i64(out.session-window, amount)
+            return
+        }
+        index = forward.channel-index(out, id)
+        index < 0 -> return
+        item = out.channels[index]: {
+            ok -> it
+
+            -> return
+        }
+        item.window = limits.add-i64(item.window, amount)
+        out = forward.update-channel(out, index, item)
+    }
+    message == channel.MSG-CHANNEL-EOF -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        _ = next
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        id == out.session-id -> {
+            event = 'eof'
+            return
+        }
+        index = forward.channel-index(out, id)
+        index < 0 -> return
+        out = forward.close-channel(out, index)
+    }
+    message == channel.MSG-CHANNEL-CLOSE -> {
+        id-opt, next = channel.parse-channel-id(out.state.payload)
+        _ = next
+        id = id-opt: {
+            ok -> it.to-i64()
+
+            -> -1
+        }
+        id == out.session-id -> {
+            out.session-closed = true
+            event = 'close'
+            close-opt = channel.close-payload(out.session-remote)
+            close-opt: {
+                ok -> out = forward.send(out, it)
+
+                -> _
+            }
+            return
+        }
+        index = forward.channel-index(out, id)
+        index < 0 -> return
+        item = out.channels[index]: {
+            ok -> it
+
+            -> return
+        }
+        posix.close-fd(item.fd)
+        out = forward.drop-channel(out, index)
+    }
+    message == channel.MSG-CHANNEL-REQUEST -> {
+        request-opt = channel.parse-request(out.state.payload)
+        request channel.channel-request
+        request-opt: {
+            ok -> {
+                request = it
+                _
+            }
+
+            -> return
+        }
+        request.id.to-i64() == out.session-id -> {
+            request.kind == 'exit-status' -> {
+                status-opt = channel.parse-exit-status(request.body)
+                status-opt: {
+                    ok -> {
+                        out.exit-status = it
+                        out.has-exit = true
+                        event = 'exit'
+                        _
+                    }
+
+                    -> _
+                }
+            }
+            request.kind == 'exit-signal' -> {
+                out.exit-status = 255
+                out.has-exit = true
+                event = 'exit'
+            }
+        }
+        request.want-reply -> {
+            reply-opt = channel.failure-payload(request.id.to-i64())
+            reply-opt: {
+                ok -> out = forward.send(out, it)
+
+                -> _
+            }
+        }
+    }
+    message == transport.MSG-KEXINIT -> {
+        out.state = kex.client-respond(out.state, out.host, out.port, out.known-text)
+        out.status = out.state.status
+        out.last-error = out.state.last-error
+    }
+    message == transport.MSG-GLOBAL-REQUEST -> {
+        name-opt, want-reply, body = channel.parse-global-request(out.state.payload)
+        _ = name-opt
+        _ = body
+        want-reply -> {
+            reply = channel.request-failure-payload()
+            out = forward.send(out, reply)
+        }
+    }
+    message == transport.MSG-DISCONNECT -> {
+        out.status = -1
+        out.last-error = 'mux: server disconnected'
+        event = 'error'
+    }
+}
+
+forward.wants-more = (state mux) (yes bool) {
+    yes = false
+    state.session-active && state.session-closed == false -> {
+        yes = true
+        return
+    }
+    state.channels.len() > 0 -> {
+        yes = true
+        return
+    }
+    state.listeners.len() > 0 -> {
+        yes = true
+        return
+    }
+    state.remotes.len() > 0 -> {
+        yes = true
+        return
+    }
+}
+
+; Sends channel data while the peer window allows it. Returns bytes consumed.
+forward.push-channel = (state mux, index i64, data []byte) (out mux, used i64) {
+    out = state
+    used = 0
+    data.len() == 0 -> return
+    item = out.channels[index]: {
+        ok -> it
+
+        -> return
+    }
+    ! item.connected -> return
+    offset = 0
+    (offset < data.len() && item.window > 0) {
+        chunk = limits.sub-i64(data.len(), offset)
+        chunk > item.window -> chunk = item.window
+        chunk > item.max -> chunk = item.max
+        chunk > MUX-CHUNK -> chunk = MUX-CHUNK
+        chunk <= 0 -> break
+        payload-opt = channel.data-payload(item.remote-id, data.slice(offset, limits.add-i64(offset, chunk)))
+        payload = payload-opt: {
+            ok -> it
+
+            -> break
+        }
+        out = forward.send(out, payload)
+        out.status != 0 -> break
+        item.window = limits.sub-i64(item.window, chunk)
+        offset = limits.add-i64(offset, chunk)
+        used = offset
+    }
+    out = forward.update-channel(out, index, item)
+}
+
+forward.push-session = (state mux, data []byte) (out mux, used i64) {
+    out = state
+    used = 0
+    data.len() == 0 -> return
+    ! out.session-active -> return
+    offset = 0
+    (offset < data.len() && out.session-window > 0) {
+        chunk = limits.sub-i64(data.len(), offset)
+        chunk > out.session-window -> chunk = out.session-window
+        chunk > out.session-max -> chunk = out.session-max
+        chunk > MUX-CHUNK -> chunk = MUX-CHUNK
+        chunk <= 0 -> break
+        payload-opt = channel.data-payload(out.session-remote, data.slice(offset, limits.add-i64(offset, chunk)))
+        payload = payload-opt: {
+            ok -> it
+
+            -> break
+        }
+        out = forward.send(out, payload)
+        out.status != 0 -> break
+        out.session-window = limits.sub-i64(out.session-window, chunk)
+        offset = limits.add-i64(offset, chunk)
+        used = offset
+    }
+}
+
+forward.step = (state mux, out-fd i32, err-fd i32, stdin-fd i32) (out mux, running bool) {
+    out = state
+    running = false
+    fds []i32 = with-cap(limits.add-i64(out.channels.len(), limits.add-i64(out.listeners.len(), 3)))
+    events []i16 = with-cap(limits.add-i64(out.channels.len(), limits.add-i64(out.listeners.len(), 3)))
+    kinds []i64 = with-cap(limits.add-i64(out.channels.len(), limits.add-i64(out.listeners.len(), 3)))
+    fds.push(out.state.fd)
+    events.push(posix.POLL-IN)
+    kinds.push(0)
+    stdin-usable = out.session-active && out.stdin-open && stdin-fd >= 0
+    stdin-usable -> {
+        fds.push(stdin-fd)
+        events.push(posix.POLL-IN)
+        kinds.push(1)
+    }
+    i <- [0..out.listeners.len()): {
+        item = out.listeners[i]: {
+            ok -> it
+
+            -> continue
+        }
+        fds.push(item.fd.to-i32())
+        events.push(posix.POLL-IN)
+        kinds.push(2)
+    }
+    i <- [0..out.channels.len()): {
+        ch = out.channels[i]: {
+            ok -> it
+
+            -> continue
+        }
+        _ = ch
+        ch-fd = out.channels[i].fd
+        readable = out.channels[i].connected && out.channels[i].window > 0
+        readable -> {
+            fds.push(ch-fd)
+            events.push(posix.POLL-IN)
+            kinds.push(3)
+        }
+        ! readable -> {
+            fds.push(-1)
+            events.push(0)
+            kinds.push(3)
+        }
+    }
+    n, ready = posix.wait-poll(fds, events, MUX-IDLE-MS)
+    running = forward.wants-more(out)
+    n < 0 -> {
+        out.status = -1
+        out.last-error = 'mux: poll failed'
+        running = false
+        return
+    }
+    n == 0 -> {
+        out = forward.credit-session(out)
+        out = forward.track-window(out)
+        return
+    }
+    j <- ready: {
+        slot = j: {
+            ok -> it
+
+            -> continue
+        }
+        fd = fds[slot]: {
+            ok -> it
+
+            -> continue
+        }
+        kind = kinds[slot]: {
+            ok -> it
+
+            -> continue
+        }
+        kind == 0 -> {
+            out, event = forward.dispatch(out, out-fd, err-fd)
+            event == 'error' -> {
+                running = false
+                return
+            }
+        }
+        kind == 1 -> {
+            buffer []byte = with-len(MUX-CHUNK)
+            got = posix.read-some(fd, buffer)
+            got > 0 -> {
+                chunk []byte = with-cap(got)
+                chunk.extend(buffer.slice(0, got))
+                out, used = forward.push-session(out, chunk)
+                _ = used
+            }
+            got == 0 -> {
+                out.stdin-open = false
+                out.session-eof-out = true
+                eof-opt = channel.eof-payload(out.session-remote)
+                eof-opt: {
+                    ok -> out = forward.send(out, it)
+
+                    -> _
+                }
+            }
+        }
+        kind == 2 -> {
+            accept-opt = forward.accept-listener(out, fd)
+            out = accept-opt
+        }
+        kind == 3 -> {
+            out = forward.pump-channel(out, fd)
+        }
+    }
+    out = forward.credit-session(out)
+    out = forward.track-window(out)
+}
+
+forward.accept-listener = (state mux, fd i32) (out mux) {
+    out = state
+    index = -1
+    i <- [0..out.listeners.len()): {
+        item = out.listeners[i]: {
+            ok -> it
+
+            -> continue
+        }
+        item.fd.to-i32() == fd -> index = i
+    }
+    index < 0 -> return
+    entry = out.listeners[index]: {
+        ok -> it
+
+        -> return
+    }
+    listener net.listener
+    listener.fd = entry.fd
+    accepted-opt = listener.accept()
+    connection net.conn
+    accepted-opt: {
+        ok -> {
+            connection = it
+            _
+        }
+
+        -> return
+    }
+    client-fd = connection.fd-of()
+    _ = posix.set-nonblock(client-fd)
+    entry.kind == MUX-LISTEN-KIND-SOCKS -> {
+        out, _ = forward.socks-handshake(out, client-fd)
+        return
+    }
+    out = forward.open-direct(out, client-fd, entry.host, entry.port)
+}
+
+forward.pump-channel = (state mux, fd i32) (out mux) {
+    out = state
+    index = -1
+    i <- [0..out.channels.len()): {
+        item = out.channels[i]: {
+            ok -> it
+
+            -> continue
+        }
+        out.channels[i].fd == fd -> index = i
+    }
+    index < 0 -> return
+    item = out.channels[index]: {
+        ok -> it
+
+        -> return
+    }
+    buffer []byte = with-len(MUX-CHUNK)
+    got = posix.read-some(fd, buffer)
+    got > 0 -> {
+        chunk []byte = with-cap(got)
+        chunk.extend(buffer.slice(0, got))
+        out, used = forward.push-channel(out, index, chunk)
+        _ = used
+        return
+    }
+    got == 0 -> {
+        eof-opt = channel.eof-payload(item.remote-id)
+        eof-opt: {
+            ok -> out = forward.send(out, it)
+
+            -> _
+        }
+        close-opt = channel.close-payload(item.remote-id)
+        close-opt: {
+            ok -> out = forward.send(out, it)
+
+            -> _
+        }
+        posix.close-fd(fd)
+        out = forward.drop-channel(out, index)
+    }
+}
+
+forward.run = (state mux, out-fd i32, err-fd i32, stdin-fd i32) (out mux) {
+    out = state
+    running = forward.wants-more(out)
+    (running && out.status == 0) {
+        out, running = forward.step(out, out-fd, err-fd, stdin-fd)
+    }
+}
+
+forward.exit-code = (state mux) (out i64) {
+    out = 0
+    state.has-exit -> out = state.exit-status
+    ! state.has-exit && state.session-active -> out = 255
+}

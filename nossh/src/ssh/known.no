@@ -1,0 +1,130 @@
+# nossh/src/ssh/keys
+
+; known_hosts storage and host-key policy. Status codes match keys.verify-known-host:
+; 1 trusted, 0 unknown host, -1 changed key.
+HOST-TRUSTED i64 = 1
+HOST-UNKNOWN i64 = 0
+HOST-CHANGED i64 = -1
+
+STRICT-YES str = 'yes'
+STRICT-NO str = 'no'
+STRICT-ACCEPT-NEW str = 'accept-new'
+STRICT-ASK str = 'ask'
+
+known.default-path = () (out str) {
+    home = os.get-env('HOME')
+    base = home: {
+        ok -> it
+
+        -> ''
+    }
+    out = ''
+    base.len() == 0 -> return
+    out = base - '/.ssh/known_hosts'
+}
+
+known.ssh-dir = () (out str) {
+    home = os.get-env('HOME')
+    base = home: {
+        ok -> it
+
+        -> ''
+    }
+    out = ''
+    base.len() == 0 -> return
+    out = base - '/.ssh'
+}
+
+known.read = (path str) (out str) {
+    out = ''
+    path.len() == 0 -> return
+    fs.is-file(path) == false -> return
+    content = fs.read-str(path)
+    text = content: {
+        ok -> it
+
+        -> ''
+    }
+    out = text
+}
+
+known.status = (text str, key keys.public-key, host str, port i64) (out i64) {
+    out = HOST-UNKNOWN
+    text.len() == 0 -> return
+    lines = text.lines()
+    i <- lines: {
+        line = i: {
+            ok -> it
+
+            -> continue
+        }
+        line.trim().len() == 0 -> continue
+        result = keys.verify-known-host(key, line, host, port)
+        result == HOST-TRUSTED -> {
+            out = HOST-TRUSTED
+            return
+        }
+        result == HOST-CHANGED -> out = HOST-CHANGED
+    }
+}
+
+known.entry = (key keys.public-key, host str, port i64) (out str) {
+    name = keys.host-name(host, port)
+    out = name - ' ' - keys.authorized-key-line(key, '')
+}
+
+known.append = (path str, key keys.public-key, host str, port i64) (ok bool) {
+    ok = false
+    path.len() == 0 -> return
+    line = known.entry(key, host, port)
+    existing = known.read(path)
+    text = ''
+    existing.len() == 0 -> text = line - '\n'
+    existing.len() > 0 -> {
+        text = existing
+        existing.ends-with('\n') == false -> text = text - '\n'
+        text = text - line - '\n'
+    }
+    result = fs.write-str(path, text)
+    ok = result: {
+        ok -> it
+
+        -> false
+    }
+}
+
+known.ensure-dir = () (ok bool) {
+    ok = false
+    dir = known.ssh-dir()
+    dir.len() == 0 -> return
+    fs.is-dir(dir) -> {
+        ok = true
+        return
+    }
+    _ = os.mkdir(dir, 448)
+    ok = fs.is-dir(dir)
+}
+
+; Resolves the effective host-key policy for a single connection.
+known.should-trust = (strict str, status i64) (out bool, reason str) {
+    out = false
+    reason = ''
+    status == HOST-TRUSTED -> {
+        out = true
+        return
+    }
+    strict == STRICT-NO -> {
+        out = true
+        reason = 'host key verification disabled'
+        return
+    }
+    status == HOST-CHANGED -> {
+        reason = 'REMOTE HOST IDENTIFICATION HAS CHANGED'
+        return
+    }
+    strict == STRICT-ACCEPT-NEW -> {
+        out = true
+        return
+    }
+    reason = 'unknown host key'
+}

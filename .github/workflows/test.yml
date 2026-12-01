@@ -2,9 +2,9 @@ name: Test
 
 # nossh 全量测试：setup-nolang 下载自包含 LLVM 的 no 编译器（无需单独装
 # LLVM/opt/llc），逐个 no run nossh/tests/*.no，做退出码 + 日志双判定。
-# 编译器版本锁定为 package.noml 声明的 v0.4.45，避免编译器 codegen 漂移
-# 把回归误报成测试失败（v0.4.44 及更早版本在 FFI 指针 cast / slice 方法
-# lowering 上有已知 bug，会让 kex/keys/transport 等测试编译失败；v0.4.45 修复）。
+# 编译器版本锁定为 package.noml 声明的 v0.4.47，避免编译器 codegen 漂移
+# 把回归误报成测试失败（v0.4.47 修复了 elemplace borrow 被误判为 fresh move
+# 导致的 double-free，并显式记录 option peel / peel clone 所有权事实）。
 # interop/ 需真实 sshd + 网络，不进 CI；test.no 是模板占位。
 on:
   push:
@@ -23,7 +23,7 @@ jobs:
 
       - uses: ./.github/actions/setup-nolang
         with:
-          version: '0.4.45'
+          version: '0.4.47'
           flavor: embedded
 
       - name: Verify toolchain

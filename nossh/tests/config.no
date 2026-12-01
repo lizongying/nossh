@@ -1,0 +1,266 @@
+# nossh/src/ssh/config
+# nossh/src/ssh/keys
+# nossh/src/ssh/known
+
+TEST-DIR = 'tmp/known-test'
+TEST-FILE = 'tmp/known-test/known_hosts'
+
+make-key = () (out ?keys.private-key) {
+    out = keys.generate-ed25519()
+}
+
+expect-glob = (pass i64) (out i64) {
+    out = pass
+    config.glob-match('*.example.com', 'a.example.com') -> out = out
+    config.glob-match('*.example.com', 'a.example.com') == false -> {
+        print('CONFIG-GLOB prefix failed')
+        out = 0
+    }
+    config.glob-match('web?', 'web1') -> out = out
+    config.glob-match('web?', 'web12') -> {
+        print('CONFIG-GLOB question failed')
+        out = 0
+    }
+    config.glob-match('*', 'anything') -> out = out
+    config.glob-match('*', 'anything') == false -> {
+        print('CONFIG-GLOB star failed')
+        out = 0
+    }
+    config.glob-match('a*b*c', 'axxbyyc') -> out = out
+    config.glob-match('a*b*c', 'axxbyy') -> {
+        print('CONFIG-GLOB tail failed')
+        out = 0
+    }
+    config.glob-match('db-*.internal', 'db-1.internal') -> out = out
+    config.glob-match('db-*.internal', 'db-1.external') -> {
+        print('CONFIG-GLOB suffix failed')
+        out = 0
+    }
+    print('CONFIG-GLOB ' - out.to-str())
+}
+
+expect-hosts = (pass i64) (out i64) {
+    out = pass
+    config.host-matches('web db-*', 'db-1') -> out = out
+    config.host-matches('web db-*', 'db-1') == false -> {
+        print('CONFIG-HOSTS pattern failed')
+        out = 0
+    }
+    config.host-matches('* !bad', 'bad') -> {
+        print('CONFIG-HOSTS negation failed')
+        out = 0
+    }
+    config.host-matches('* !bad', 'good') -> out = out
+    config.host-matches('web', 'db') -> {
+        print('CONFIG-HOSTS mismatch failed')
+        out = 0
+    }
+    print('CONFIG-HOSTS ' - out.to-str())
+}
+
+expect-parse = (pass i64) (out i64) {
+    out = pass
+    text = 'Host web\n    HostName 10.0.0.1\n    Port 2222\n    User deploy\n    IdentityFile ~/.ssh/id_web\n\nHost *\n    User fallback\n    Port 2022\n    StrictHostKeyChecking accept-new\n'
+    first = config.parse(text, 'web')
+    first.host-name == '10.0.0.1' -> out = out
+    first.host-name != '10.0.0.1' -> {
+        print('CONFIG-PARSE hostname ' - first.host-name)
+        out = 0
+    }
+    first.port == 2222 -> out = out
+    first.port != 2222 -> {
+        print('CONFIG-PARSE port ' - first.port.to-str())
+        out = 0
+    }
+    first.user == 'deploy' -> out = out
+    first.user != 'deploy' -> {
+        print('CONFIG-PARSE user ' - first.user)
+        out = 0
+    }
+    first.identity-files.len() == 1 -> out = out
+    first.identity-files.len() != 1 -> out = 0
+    second = config.parse(text, 'other')
+    second.user == 'fallback' -> out = out
+    second.user != 'fallback' -> {
+        print('CONFIG-PARSE fallback user ' - second.user)
+        out = 0
+    }
+    second.port == 2022 -> out = out
+    second.port != 2022 -> out = 0
+    second.host-name == '' -> out = out
+    second.strict == known.STRICT-ACCEPT-NEW -> out = out
+    second.strict != known.STRICT-ACCEPT-NEW -> {
+        print('CONFIG-PARSE strict ' - second.strict)
+        out = 0
+    }
+    print('CONFIG-PARSE ' - out.to-str())
+}
+
+expect-tokens = (pass i64) (out i64) {
+    out = pass
+    expanded = config.expand-tokens('%h:%p %r', 'host1', 2200, 'alice')
+    expanded == 'host1:2200 alice' -> out = out
+    expanded != 'host1:2200 alice' -> {
+        print('CONFIG-TOKENS ' - expanded)
+        out = 0
+    }
+    literal = config.expand-tokens('100%%', 'h', 22, 'u')
+    literal == '100%' -> out = out
+    literal != '100%' -> {
+        print('CONFIG-TOKENS percent ' - literal)
+        out = 0
+    }
+    print('CONFIG-TOKENS ' - out.to-str())
+}
+
+expect-option = (pass i64) (out i64) {
+    out = pass
+    base = config.defaults()
+    base = config.apply-option(base, 'Port=2200', 'host')
+    base.port == 2200 -> out = out
+    base.port != 2200 -> {
+        print('CONFIG-OPTION port ' - base.port.to-str())
+        out = 0
+    }
+    base = config.apply-option(base, 'StrictHostKeyChecking=no', 'host')
+    base.strict == known.STRICT-NO -> out = out
+    base.strict != known.STRICT-NO -> out = 0
+    base = config.apply-option(base, 'UserKnownHostsFile=/dev/null', 'host')
+    base.known-hosts == '/dev/null' -> out = out
+    base.known-hosts != '/dev/null' -> out = 0
+    print('CONFIG-OPTION ' - out.to-str())
+}
+
+expect-known = (pass i64) (out i64) {
+    out = pass
+    fs.is-dir(TEST-DIR) -> {
+        _ = fs.remove(TEST-FILE)
+    }
+    fs.is-dir(TEST-DIR) == false -> {
+        _ = os.mkdir(TEST-DIR, 448)
+    }
+    key-opt = make-key()
+    key keys.private-key
+    key-opt: {
+        ok -> {
+            key = it
+            _
+        }
+
+        -> {
+            print('KNOWN-KEY generation failed')
+            out = 0
+            return
+        }
+    }
+    public-opt = keys.decode-public(key.public-blob)
+    public keys.public-key
+    public-opt: {
+        ok -> {
+            public = it
+            _
+        }
+
+        -> {
+            print('KNOWN-KEY decode failed')
+            out = 0
+            return
+        }
+    }
+    empty = known.read(TEST-FILE)
+    empty.len() == 0 -> out = out
+    empty.len() != 0 -> out = 0
+    known.status(empty, public, 'host.example', 22) == known.HOST-UNKNOWN -> out = out
+    known.status(empty, public, 'host.example', 22) != known.HOST-UNKNOWN -> {
+        print('KNOWN-STATUS empty failed')
+        out = 0
+    }
+    saved = known.append(TEST-FILE, public, 'host.example', 22)
+    saved -> out = out
+    ! saved -> {
+        print('KNOWN-APPEND failed')
+        out = 0
+    }
+    text = known.read(TEST-FILE)
+    text.len() > 0 -> out = out
+    text.len() == 0 -> out = 0
+    known.status(text, public, 'host.example', 22) == known.HOST-TRUSTED -> out = out
+    known.status(text, public, 'host.example', 22) != known.HOST-TRUSTED -> {
+        print('KNOWN-STATUS trusted failed')
+        out = 0
+    }
+    known.status(text, public, 'other.example', 22) == known.HOST-UNKNOWN -> out = out
+    known.status(text, public, 'other.example', 22) != known.HOST-UNKNOWN -> out = 0
+    saved-port = known.append(TEST-FILE, public, 'host.example', 2222)
+    saved-port -> out = out
+    ! saved-port -> out = 0
+    text-port = known.read(TEST-FILE)
+    known.status(text-port, public, 'host.example', 2222) == known.HOST-TRUSTED -> out = out
+    known.status(text-port, public, 'host.example', 2222) != known.HOST-TRUSTED -> {
+        print('KNOWN-STATUS port failed')
+        out = 0
+    }
+    known.status(text-port, public, 'host.example', 22) == known.HOST-TRUSTED -> out = out
+    known.status(text-port, public, 'host.example', 22) != known.HOST-TRUSTED -> out = 0
+    other-opt = make-key()
+    other keys.private-key
+    other-opt: {
+        ok -> {
+            other = it
+            _
+        }
+
+        -> {
+            out = 0
+            return
+        }
+    }
+    other-public-opt = keys.decode-public(other.public-blob)
+    other-public keys.public-key
+    other-public-opt: {
+        ok -> {
+            other-public = it
+            _
+        }
+
+        -> {
+            out = 0
+            return
+        }
+    }
+    known.status(text-port, other-public, 'host.example', 22) == known.HOST-CHANGED -> out = out
+    known.status(text-port, other-public, 'host.example', 22) != known.HOST-CHANGED -> {
+        print('KNOWN-STATUS changed failed')
+        out = 0
+    }
+    trust-unknown, reason-unknown = known.should-trust(known.STRICT-ASK, known.HOST-UNKNOWN)
+    ! trust-unknown -> out = out
+    trust-unknown -> out = 0
+    reason-unknown.len() > 0 -> out = out
+    trust-accept, _ = known.should-trust(known.STRICT-ACCEPT-NEW, known.HOST-UNKNOWN)
+    trust-accept -> out = out
+    ! trust-accept -> out = 0
+    trust-changed, _ = known.should-trust(known.STRICT-ACCEPT-NEW, known.HOST-CHANGED)
+    ! trust-changed -> out = out
+    trust-changed -> out = 0
+    trust-off, _ = known.should-trust(known.STRICT-NO, known.HOST-CHANGED)
+    trust-off -> out = out
+    ! trust-off -> out = 0
+    print('KNOWN-HOSTS ' - out.to-str())
+    key.leave()
+    other.leave()
+}
+
+main-fn = () {
+    pass = 1
+    pass = expect-glob(pass)
+    pass = expect-hosts(pass)
+    pass = expect-parse(pass)
+    pass = expect-tokens(pass)
+    pass = expect-option(pass)
+    pass = expect-known(pass)
+    pass == 1 -> print('ALL TESTS PASSED')
+    pass == 0 -> print('SOME TESTS FAILED')
+}
+
+main-fn()

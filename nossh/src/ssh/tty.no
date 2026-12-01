@@ -1,0 +1,257 @@
+# nossh/src/ssh/limits
+# nossh/src/ssh/posix
+
+; Terminal control: raw mode, window size and password entry. Every entry point
+; degrades to a safe no-op when the descriptor is not a terminal, so the same
+; client code runs under pipes, CI and interactive shells.
+TCSANOW = 0
+O-RDWR = 2
+TERMIOS-SIZE = 128
+WINSIZE-SIZE = 8
+TIOCGWINSZ-DARWIN = 1074295912
+TIOCGWINSZ-LINUX = 21523
+DEFAULT-COLUMNS = 80
+DEFAULT-ROWS = 24
+CTRL-C = 3
+CTRL-D = 4
+BACKSPACE = 8
+DELETE = 127
+NEWLINE = 10
+CARRIAGE-RETURN = 13
+
+#{c}
+_tcgetattr = (fd i32, state *byte) (rc i32)
+
+#{c}
+_tcsetattr = (fd i32, action i32, state *byte) (rc i32)
+
+#{c}
+_cfmakeraw = (state *byte) ()
+
+#{c}
+_ioctl = (fd i32, request i64, arg *byte) (rc i32)
+
+#{c}
+_isatty = (fd i32) (rc i32)
+
+tty-state {
+    fd i64
+    saved []byte
+    active bool
+}
+
+tty.is-tty = (fd i64) (yes bool) {
+    yes = false
+    fd < 0 -> return
+    yes = _isatty(fd) == 1
+}
+
+tty.raw = (fd i64) (out ?tty-state) {
+    out = err('term: not a terminal')
+    tty.is-tty(fd) == false -> return
+    saved []byte = with-len(TERMIOS-SIZE)
+    got = _tcgetattr(fd, saved as *byte)
+    got != 0 -> return
+    state tty-state
+    state.fd = fd
+    state.saved = saved
+    state.active = false
+    raw []byte = with-cap(TERMIOS-SIZE)
+    raw.extend(saved)
+    _cfmakeraw(raw as *byte)
+    applied = _tcsetattr(fd, TCSANOW, raw as *byte)
+    applied != 0 -> return
+    state.active = true
+    out = state
+}
+
+tty.restore-mode = (state tty-state) {
+    state.active == false -> return
+    state.saved.len() != TERMIOS-SIZE -> return
+    _ = _tcsetattr(state.fd, TCSANOW, state.saved as *byte)
+}
+
+tty.size-of = (fd i64) (cols i64, rows i64, ok bool) {
+    cols = DEFAULT-COLUMNS
+    rows = DEFAULT-ROWS
+    ok = false
+    buffer []byte = with-len(WINSIZE-SIZE)
+    rc = _ioctl(fd, TIOCGWINSZ-DARWIN, buffer as *byte)
+    rc != 0 -> rc = _ioctl(fd, TIOCGWINSZ-LINUX, buffer as *byte)
+    rc != 0 -> return
+    row-value = buffer.load-le-u16(0)
+    column-value = buffer.load-le-u16(2)
+    row-count = row-value.to-i64()
+    column-count = column-value.to-i64()
+    row-count <= 0 || column-count <= 0 -> return
+    cols = column-count
+    rows = row-count
+    ok = true
+}
+
+tty.window-size = () (cols i64, rows i64, ok bool) {
+    cols, rows, ok = tty.size-of(0)
+}
+
+tty.term-type = () (out str) {
+    raw = os.get-env('TERM')
+    text = raw: {
+        ok -> it
+
+        -> ''
+    }
+    out = text
+    out.len() == 0 -> out = 'xterm-256color'
+    out.len() > 64 -> out = 'xterm-256color'
+}
+
+tty.emit-fd = (fd i64, text str) (ok bool) {
+    ok = false
+    text.len() == 0 -> {
+        ok = true
+        return
+    }
+    ok = posix.write-fd(fd, text.to-bytes())
+}
+
+tty.emit = (text str) (ok bool) {
+    ok = tty.emit-fd(1, text)
+}
+
+tty.emit-err = (text str) (ok bool) {
+    ok = tty.emit-fd(2, text)
+}
+
+tty.read-char = (fd i64) (value i64, ok bool) {
+    value = 0
+    ok = false
+    buffer []byte = with-len(1)
+    got = posix.read-some(fd, buffer)
+    got != 1 -> return
+    first = buffer[0]: {
+        ok -> it.to-i64()
+
+        -> return
+    }
+    value = first
+    ok = true
+}
+
+; Reads one line from a terminal with echo disabled. The prompt goes to the
+; terminal itself so piping stdin/stdout never leaks the password prompt.
+tty.prompt-password = (prompt str) (out ?str) {
+    out = err('term: cannot open terminal')
+    fd = fs.open-file('/dev/tty', O-RDWR, 0)
+    fd < 0 -> return
+    state-opt = tty.raw(fd)
+    state tty-state
+    state-opt: {
+        ok -> {
+            state = it
+            _
+        }
+
+        -> {
+            _ = fs.close(fd)
+            out = err('term: cannot disable echo')
+            return
+        }
+    }
+    _ = tty.emit-fd(fd, prompt)
+    line []byte = with-cap(256)
+    out = err('term: password entry cancelled')
+    !! {
+        value, got = tty.read-char(fd)
+        ! got -> {
+            out = err('term: password read failed')
+            break
+        }
+        value == NEWLINE || value == CARRIAGE-RETURN -> {
+            out = line.to-str()
+            break
+        }
+        value == CTRL-C || value == CTRL-D -> {
+            out = err('term: password entry cancelled')
+            break
+        }
+        value == BACKSPACE || value == DELETE -> {
+            line.len() > 0 -> {
+                trimmed []byte = with-cap(limits.sub-i64(line.len(), 1))
+                trimmed.extend(line.slice(0, limits.sub-i64(line.len(), 1)))
+                line = trimmed
+                _ = tty.erase-char(fd)
+            }
+            continue
+        }
+        line.len() >= 4096 -> {
+            out = err('term: password too long')
+            break
+        }
+        value >= 32 -> {
+            line.push(value)
+            _ = tty.emit-fd(fd, '*')
+        }
+    }
+    _ = tty.emit-fd(fd, '\n')
+    tty.restore-mode(state)
+    _ = fs.close(fd)
+}
+
+tty.prompt-line = (prompt str) (out ?str) {
+    out = err('term: cannot open terminal')
+    fd = fs.open-file('/dev/tty', O-RDWR, 0)
+    fd < 0 -> return
+    _ = tty.emit-fd(fd, prompt)
+    line []byte = with-cap(256)
+    out = err('term: input cancelled')
+    !! {
+        value, got = tty.read-char(fd)
+        ! got -> {
+            out = err('term: input read failed')
+            break
+        }
+        value == NEWLINE || value == CARRIAGE-RETURN -> {
+            out = line.to-str()
+            break
+        }
+        value == CTRL-C || value == CTRL-D -> {
+            out = err('term: input cancelled')
+            break
+        }
+        value == BACKSPACE || value == DELETE -> {
+            line.len() > 0 -> {
+                trimmed []byte = with-cap(limits.sub-i64(line.len(), 1))
+                trimmed.extend(line.slice(0, limits.sub-i64(line.len(), 1)))
+                line = trimmed
+            }
+            continue
+        }
+        line.len() >= 4096 -> {
+            out = err('term: input too long')
+            break
+        }
+        line.push(value)
+    }
+    _ = fs.close(fd)
+}
+
+tty.erase-char = (fd i64) (ok bool) {
+    ok = false
+    erase []byte = with-cap(3)
+    erase.push(BACKSPACE)
+    erase.push(32)
+    erase.push(BACKSPACE)
+    ok = tty.emit-fd(fd, erase.to-str())
+}
+
+tty.confirm = (prompt str) (yes bool) {
+    yes = false
+    answer-opt = tty.prompt-line(prompt)
+    answer = answer-opt: {
+        ok -> it
+
+        -> return
+    }
+    text = answer.trim().to-lower()
+    yes = text == 'y' || text == 'yes'
+}
