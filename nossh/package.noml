@@ -8,10 +8,10 @@
   organization: ''
   repository: 'https://github.com/lizongying/nossh'
   homepage: 'https://github.com/lizongying/nossh'
-  license: ''
+  license: 'MIT'
   dependencies: []
   compiler: {
-    version: 'v0.4.45'
+    version: 'v0.4.47'
   }
   category: 'networking'
   ignore: []
