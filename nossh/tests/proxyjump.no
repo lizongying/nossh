@@ -1,6 +1,5 @@
 # nossh/src/ssh/cli
 # nossh/src/ssh/config
-# nossh/src/ssh/known
 
 check-endpoint = (pass i64, spec str, host str, user str, port i64) (out i64) {
     out = pass

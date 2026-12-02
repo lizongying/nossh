@@ -1,5 +1,14 @@
 # nossh Release History
 
+## v0.2.2
+
+- feat(docs): add a bilingual Docusaurus site with a project homepage, introduction and usage guides
+- docs: link the documentation site and nohub package page from the README
+- build: upgrade the pinned Nolang compiler from v0.4.47 to v0.4.49
+- refactor(ssh): declare explicit self results for receiver-mutating methods
+- chore(no): apply the v0.4.49 formatter across the package
+- ci: build and deploy the documentation site to GitHub Pages on release tags
+
 ## v0.2.1
 
 - feat(win32): add native Windows amd64 and arm64 builds with Winsock and console adapters

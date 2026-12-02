@@ -1,6 +1,4 @@
 # nossh/src/ssh/channel
-# nossh/src/ssh/client
-# nossh/src/ssh/keys
 # nossh/src/ssh/kex
 # nossh/src/ssh/limits
 # nossh/src/ssh/posix

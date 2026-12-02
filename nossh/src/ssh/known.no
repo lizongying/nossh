@@ -2,14 +2,14 @@
 
 ; known_hosts storage and host-key policy. Status codes match keys.verify-known-host:
 ; 1 trusted, 0 unknown host, -1 changed key.
-HOST-TRUSTED i64 = 1
-HOST-UNKNOWN i64 = 0
-HOST-CHANGED i64 = -1
+HOST-TRUSTED = 1
+HOST-UNKNOWN = 0
+HOST-CHANGED = -1
 
-STRICT-YES str = 'yes'
-STRICT-NO str = 'no'
-STRICT-ACCEPT-NEW str = 'accept-new'
-STRICT-ASK str = 'ask'
+STRICT-YES = 'yes'
+STRICT-NO = 'no'
+STRICT-ACCEPT-NEW = 'accept-new'
+STRICT-ASK = 'ask'
 
 known.default-path = () (out str) {
     home = os.get-env('HOME')

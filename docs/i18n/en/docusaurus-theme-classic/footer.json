@@ -1,0 +1,38 @@
+{
+  "link.title.文档": {
+    "message": "Docs",
+    "description": "The title of the footer links column with title=文档 in the footer"
+  },
+  "link.title.资源": {
+    "message": "Resources",
+    "description": "The title of the footer links column with title=资源 in the footer"
+  },
+  "link.item.label.项目介绍": {
+    "message": "Introduction",
+    "description": "The label of footer link with label=项目介绍 linking to /docs/intro"
+  },
+  "link.item.label.使用指南": {
+    "message": "Usage Guide",
+    "description": "The label of footer link with label=使用指南 linking to /docs/usage"
+  },
+  "link.item.label.更新日志": {
+    "message": "Changelog",
+    "description": "The label of footer link with label=更新日志 linking to /docs/history"
+  },
+  "link.item.label.GitHub 仓库": {
+    "message": "GitHub Repository",
+    "description": "The label of footer link with label=GitHub 仓库 linking to https://github.com/lizongying/nossh"
+  },
+  "link.item.label.Nolang 语言": {
+    "message": "Nolang Language",
+    "description": "The label of footer link with label=Nolang 语言 linking to https://github.com/lizongying/nolang"
+  },
+  "link.item.label.nohub 包页面": {
+    "message": "nohub Package Page",
+    "description": "The label of footer link with label=nohub 包页面 linking to https://lizongying.github.io/nohub/?package=nossh:tatest@github.com/lizongying/nossh"
+  },
+  "copyright": {
+    "message": "Copyright © 2026 lizongying. Built with Docusaurus.",
+    "description": "The footer copyright"
+  }
+}

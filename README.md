@@ -2,6 +2,8 @@
 
 基于 [Nolang](https://github.com/lizongying/nolang) 的 SSH-2 客户端，由 [nobootstrap](https://github.com/lizongying/nobootstrap) 生成。除 transport / kex / keys / crypto / wire 等协议栈模块外，还提供完整的命令行客户端：主机密钥校验、公钥/口令认证、exec/shell/subsystem、本地/远程/SOCKS 端口转发、`ssh_config` 与 `known_hosts`。
 
+文档站：[nossh docs](https://lizongying.github.io/nossh/)（中文 / English）
+
 nohub 包页面：[nossh](https://lizongying.github.io/nohub/?package=nossh:tatest@github.com/lizongying/nossh)
 
 每个 Release 同时发布两类产物：

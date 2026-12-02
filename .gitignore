@@ -1,6 +1,9 @@
 # Build output
 dist/
 bin/
+docs/build/
+docs/.docusaurus/
+docs/node_modules/
 *.ll
 *.wasm
 

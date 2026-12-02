@@ -4,8 +4,17 @@ sidebar_position: 2
 
 # 更新日誌
 
-本頁面收錄 Nolang 各版本的發布紀錄，與倉庫根目錄的 `HISTORY.md` 保持一致。
+本頁面收錄 nossh 各版本的發布紀錄，與倉庫根目錄的 `HISTORY.md` 保持一致。
 
+
+## v0.2.2
+
+- feat(docs): add a bilingual Docusaurus site with a project homepage, introduction and usage guides
+- docs: link the documentation site and nohub package page from the README
+- build: upgrade the pinned Nolang compiler from v0.4.47 to v0.4.49
+- refactor(ssh): declare explicit self results for receiver-mutating methods
+- chore(no): apply the v0.4.49 formatter across the package
+- ci: build and deploy the documentation site to GitHub Pages on release tags
 
 ## v0.2.1
 
@@ -33,7 +42,7 @@ sidebar_position: 2
 ## v0.1.6
 
 - feat(docs): document `no install` for binaries and `no add` for the prebuilt AST package
-- fix(release): append -v<version> to binary asset names so `no install nossh@github.com/lizongying/nossh` resolves
+- fix(release): append `-v<version>` to binary asset names so `no install nossh@github.com/lizongying/nossh` resolves
 
 ## v0.1.5
 

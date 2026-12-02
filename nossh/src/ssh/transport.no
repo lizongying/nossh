@@ -7,17 +7,17 @@
 
 ; SSH-2 transport state. Packet I/O uses the nonblocking POSIX seam with bounded
 ; poll deadlines; protocol state remains explicit and single-owner.
-MSG-DISCONNECT i64 = 1
-MSG-IGNORE i64 = 2
-MSG-UNIMPLEMENTED i64 = 3
-MSG-DEBUG i64 = 4
-MSG-SERVICE-REQUEST i64 = 5
-MSG-SERVICE-ACCEPT i64 = 6
-MSG-KEXINIT i64 = 20
-MSG-NEWKEYS i64 = 21
-MSG-EXT-INFO i64 = 7
-MSG-GLOBAL-REQUEST i64 = 80
-MSG-REQUEST-FAILURE i64 = 82
+MSG-DISCONNECT = 1
+MSG-IGNORE = 2
+MSG-UNIMPLEMENTED = 3
+MSG-DEBUG = 4
+MSG-SERVICE-REQUEST = 5
+MSG-SERVICE-ACCEPT = 6
+MSG-KEXINIT = 20
+MSG-NEWKEYS = 21
+MSG-EXT-INFO = 7
+MSG-GLOBAL-REQUEST = 80
+MSG-REQUEST-FAILURE = 82
 
 transport {
     fd i32
@@ -94,7 +94,7 @@ transport {
     leave
 }
 
-transport.leave = () {
+transport.leave = () (self) {
     crypto.wipe(.key-in)
     crypto.wipe(.iv-in)
     crypto.wipe(.mac-in)

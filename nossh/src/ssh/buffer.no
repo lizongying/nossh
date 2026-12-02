@@ -30,7 +30,7 @@ byte-buffer.remaining = () (out []byte) {
     out = .data.slice(.pos, .data.len())
 }
 
-byte-buffer.take = (n i64) (out ?[]byte) {
+byte-buffer.take = (n i64) (self, out ?[]byte) {
     out = nil
     n < 0 -> {
         out = err('buffer: negative length')
@@ -54,7 +54,7 @@ byte-buffer.take = (n i64) (out ?[]byte) {
     out = data
 }
 
-byte-buffer.compact = () {
+byte-buffer.compact = () (self) {
     .pos == 0 -> return
     remaining = .remaining()
     fresh []byte = with-cap(.limit)
@@ -63,7 +63,7 @@ byte-buffer.compact = () {
     .pos = 0
 }
 
-byte-buffer.clear = () {
+byte-buffer.clear = () (self) {
     .data.fill(0)
     .data.clear()
     .pos = 0
@@ -73,7 +73,7 @@ byte-buffer {
     leave
 }
 
-byte-buffer.leave = () {
+byte-buffer.leave = () (self) {
     .clear()
 }
 
