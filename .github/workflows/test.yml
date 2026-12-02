@@ -37,5 +37,7 @@ jobs:
 
       - name: Run tests
         env:
-          JOBS: 4
+          # v0.4.49 的 AST 快取在並行 no run 下偶發讀到不完整模組，導致
+          # openssh-keys.no 隨機失敗；串行執行可穩定通過全部 15 項測試。
+          JOBS: 1
         run: ./nossh/scripts/run-nossh-tests.sh
