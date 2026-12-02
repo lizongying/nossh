@@ -4,10 +4,13 @@
 ; Terminal control: raw mode, window size and password entry. Every entry point
 ; degrades to a safe no-op when the descriptor is not a terminal, so the same
 ; client code runs under pipes, CI and interactive shells.
+
 TCSANOW = 0
 O-RDWR = 2
 TERMIOS-SIZE = 128
 WINSIZE-SIZE = 8
+CONSOLE-MODE-SIZE = 4
+CONSOLE-INFO-SIZE = 32
 TIOCGWINSZ-DARWIN = 1074295912
 TIOCGWINSZ-LINUX = 21523
 DEFAULT-COLUMNS = 80
@@ -19,6 +22,11 @@ DELETE = 127
 NEWLINE = 10
 CARRIAGE-RETURN = 13
 
+; Windows console modes.
+ENABLE-PROCESSED-INPUT = 1
+ENABLE-LINE-INPUT = 2
+ENABLE-ECHO-INPUT = 8
+
 #{c}
 _tcgetattr = (fd i32, state *byte) (rc i32)
 
@@ -26,7 +34,7 @@ _tcgetattr = (fd i32, state *byte) (rc i32)
 _tcsetattr = (fd i32, action i32, state *byte) (rc i32)
 
 #{c}
-_cfmakeraw = (state *byte) ()
+_cfmakeraw = (state *byte)
 
 #{c}
 _ioctl = (fd i32, request i64, arg *byte) (rc i32)
@@ -34,23 +42,36 @@ _ioctl = (fd i32, request i64, arg *byte) (rc i32)
 #{c}
 _isatty = (fd i32) (rc i32)
 
+#{c}
+_GetConsoleMode = (handle i64, state *byte) (ok i32)
+
+#{c}
+_SetConsoleMode = (handle i64, mode i32) (ok i32)
+
+#{c}
+_GetConsoleScreenBufferInfo = (handle i64, info *byte) (ok i32)
+
 tty-state {
     fd i64
     saved []byte
     active bool
 }
 
+; ── POSIX implementations ──────────────────────────────────────────────
+
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 tty.is-tty = (fd i64) (yes bool) {
     yes = false
     fd < 0 -> return
-    yes = _isatty(fd) == 1
+    yes = _isatty(fd.to-i32()) == 1
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 tty.raw = (fd i64) (out ?tty-state) {
     out = err('term: not a terminal')
     tty.is-tty(fd) == false -> return
     saved []byte = with-len(TERMIOS-SIZE)
-    got = _tcgetattr(fd, saved as *byte)
+    got = _tcgetattr(fd.to-i32(), saved as *byte)
     got != 0 -> return
     state tty-state
     state.fd = fd
@@ -59,25 +80,27 @@ tty.raw = (fd i64) (out ?tty-state) {
     raw []byte = with-cap(TERMIOS-SIZE)
     raw.extend(saved)
     _cfmakeraw(raw as *byte)
-    applied = _tcsetattr(fd, TCSANOW, raw as *byte)
+    applied = _tcsetattr(fd.to-i32(), TCSANOW, raw as *byte)
     applied != 0 -> return
     state.active = true
     out = state
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 tty.restore-mode = (state tty-state) {
     state.active == false -> return
     state.saved.len() != TERMIOS-SIZE -> return
-    _ = _tcsetattr(state.fd, TCSANOW, state.saved as *byte)
+    _ = _tcsetattr(state.fd.to-i32(), TCSANOW, state.saved as *byte)
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 tty.size-of = (fd i64) (cols i64, rows i64, ok bool) {
     cols = DEFAULT-COLUMNS
     rows = DEFAULT-ROWS
     ok = false
     buffer []byte = with-len(WINSIZE-SIZE)
-    rc = _ioctl(fd, TIOCGWINSZ-DARWIN, buffer as *byte)
-    rc != 0 -> rc = _ioctl(fd, TIOCGWINSZ-LINUX, buffer as *byte)
+    rc = _ioctl(fd.to-i32(), TIOCGWINSZ-DARWIN, buffer as *byte)
+    rc != 0 -> rc = _ioctl(fd.to-i32(), TIOCGWINSZ-LINUX, buffer as *byte)
     rc != 0 -> return
     row-value = buffer.load-le-u16(0)
     column-value = buffer.load-le-u16(2)
@@ -89,56 +112,9 @@ tty.size-of = (fd i64) (cols i64, rows i64, ok bool) {
     ok = true
 }
 
-tty.window-size = () (cols i64, rows i64, ok bool) {
-    cols, rows, ok = tty.size-of(0)
-}
-
-tty.term-type = () (out str) {
-    raw = os.get-env('TERM')
-    text = raw: {
-        ok -> it
-
-        -> ''
-    }
-    out = text
-    out.len() == 0 -> out = 'xterm-256color'
-    out.len() > 64 -> out = 'xterm-256color'
-}
-
-tty.emit-fd = (fd i64, text str) (ok bool) {
-    ok = false
-    text.len() == 0 -> {
-        ok = true
-        return
-    }
-    ok = posix.write-fd(fd, text.to-bytes())
-}
-
-tty.emit = (text str) (ok bool) {
-    ok = tty.emit-fd(1, text)
-}
-
-tty.emit-err = (text str) (ok bool) {
-    ok = tty.emit-fd(2, text)
-}
-
-tty.read-char = (fd i64) (value i64, ok bool) {
-    value = 0
-    ok = false
-    buffer []byte = with-len(1)
-    got = posix.read-some(fd, buffer)
-    got != 1 -> return
-    first = buffer[0]: {
-        ok -> it.to-i64()
-
-        -> return
-    }
-    value = first
-    ok = true
-}
-
 ; Reads one line from a terminal with echo disabled. The prompt goes to the
 ; terminal itself so piping stdin/stdout never leaks the password prompt.
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 tty.prompt-password = (prompt str) (out ?str) {
     out = err('term: cannot open terminal')
     fd = fs.open-file('/dev/tty', O-RDWR, 0)
@@ -197,6 +173,7 @@ tty.prompt-password = (prompt str) (out ?str) {
     _ = fs.close(fd)
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 tty.prompt-line = (prompt str) (out ?str) {
     out = err('term: cannot open terminal')
     fd = fs.open-file('/dev/tty', O-RDWR, 0)
@@ -233,6 +210,203 @@ tty.prompt-line = (prompt str) (out ?str) {
         line.push(value)
     }
     _ = fs.close(fd)
+}
+
+; ── Windows implementations ────────────────────────────────────────────
+
+#{win-amd64, win-arm64}
+tty.is-tty = (fd i64) (yes bool) {
+    yes = false
+    fd < 0 || fd > 2 -> return
+    handle = os.win-get-std-handle(fd)
+    state []byte = with-len(CONSOLE-MODE-SIZE)
+    ok = _GetConsoleMode(handle, state as *byte)
+    ok == 1 -> yes = true
+}
+
+#{win-amd64, win-arm64}
+tty.raw = (fd i64) (out ?tty-state) {
+    out = err('term: not a terminal')
+    tty.is-tty(fd) == false -> return
+    handle = os.win-get-std-handle(fd)
+    saved []byte = with-len(CONSOLE-MODE-SIZE)
+    got = _GetConsoleMode(handle, saved as *byte)
+    got != 1 -> return
+    mode = saved.load-le-u32(0).to-i64()
+    disabled = ENABLE-ECHO-INPUT | ENABLE-LINE-INPUT | ENABLE-PROCESSED-INPUT
+    raw-mode = mode & ~disabled
+    applied = _SetConsoleMode(handle, raw-mode.to-i32())
+    applied != 1 -> return
+    state tty-state
+    state.fd = fd
+    state.saved = saved
+    state.active = true
+    out = state
+}
+
+#{win-amd64, win-arm64}
+tty.restore-mode = (state tty-state) {
+    state.active == false -> return
+    state.saved.len() != CONSOLE-MODE-SIZE -> return
+    handle = os.win-get-std-handle(state.fd)
+    mode = state.saved.load-le-u32(0).to-i64()
+    _ = _SetConsoleMode(handle, mode.to-i32())
+}
+
+#{win-amd64, win-arm64}
+tty.size-of = (fd i64) (cols i64, rows i64, ok bool) {
+    cols = DEFAULT-COLUMNS
+    rows = DEFAULT-ROWS
+    ok = false
+    fd < 0 || fd > 2 -> return
+    handle = os.win-get-std-handle(fd)
+    info []byte = with-len(CONSOLE-INFO-SIZE)
+    rc = _GetConsoleScreenBufferInfo(handle, info as *byte)
+    rc != 1 -> return
+    column-count = info.load-le-u16(0).to-i64()
+    row-count = info.load-le-u16(2).to-i64()
+    column-count <= 0 || row-count <= 0 -> return
+    cols = column-count
+    rows = row-count
+    ok = true
+}
+
+#{win-amd64, win-arm64}
+tty.prompt-password = (prompt str) (out ?str) {
+    out = err('term: cannot disable echo')
+    state-opt = tty.raw(0)
+    state tty-state
+    state-opt: {
+        ok -> {
+            state = it
+            _
+        }
+
+        -> return
+    }
+    _ = tty.emit(prompt)
+    line []byte = with-cap(256)
+    out = err('term: password entry cancelled')
+    !! {
+        value, got = tty.read-char(0)
+        ! got -> {
+            out = err('term: password read failed')
+            break
+        }
+        value == NEWLINE || value == CARRIAGE-RETURN -> {
+            out = line.to-str()
+            break
+        }
+        value == CTRL-C || value == CTRL-D -> {
+            out = err('term: password entry cancelled')
+            break
+        }
+        value == BACKSPACE || value == DELETE -> {
+            line.len() > 0 -> {
+                trimmed []byte = with-cap(limits.sub-i64(line.len(), 1))
+                trimmed.extend(line.slice(0, limits.sub-i64(line.len(), 1)))
+                line = trimmed
+                _ = tty.emit('\b \b')
+            }
+            continue
+        }
+        line.len() >= 4096 -> {
+            out = err('term: password too long')
+            break
+        }
+        value >= 32 -> {
+            line.push(value)
+            _ = tty.emit('*')
+        }
+    }
+    _ = tty.emit('\n')
+    tty.restore-mode(state)
+}
+
+#{win-amd64, win-arm64}
+tty.prompt-line = (prompt str) (out ?str) {
+    out = err('term: cannot open terminal')
+    _ = tty.emit(prompt)
+    line []byte = with-cap(256)
+    out = err('term: input cancelled')
+    !! {
+        value, got = tty.read-char(0)
+        ! got -> {
+            out = err('term: input read failed')
+            break
+        }
+        value == NEWLINE || value == CARRIAGE-RETURN -> {
+            out = line.to-str()
+            break
+        }
+        value == CTRL-C || value == CTRL-D -> {
+            out = err('term: input cancelled')
+            break
+        }
+        value == BACKSPACE || value == DELETE -> {
+            line.len() > 0 -> {
+                trimmed []byte = with-cap(limits.sub-i64(line.len(), 1))
+                trimmed.extend(line.slice(0, limits.sub-i64(line.len(), 1)))
+                line = trimmed
+            }
+            continue
+        }
+        line.len() >= 4096 -> {
+            out = err('term: input too long')
+            break
+        }
+        line.push(value)
+    }
+}
+
+; ── Shared helpers ─────────────────────────────────────────────────────
+
+tty.window-size = () (cols i64, rows i64, ok bool) {
+    cols, rows, ok = tty.size-of(0)
+}
+
+tty.term-type = () (out str) {
+    raw = os.get-env('TERM')
+    text = raw: {
+        ok -> it
+
+        -> ''
+    }
+    out = text
+    out.len() == 0 -> out = 'xterm-256color'
+    out.len() > 64 -> out = 'xterm-256color'
+}
+
+tty.emit-fd = (fd i64, text str) (ok bool) {
+    ok = false
+    text.len() == 0 -> {
+        ok = true
+        return
+    }
+    ok = posix.write-fd(fd.to-i32(), text.to-bytes())
+}
+
+tty.emit = (text str) (ok bool) {
+    ok = tty.emit-fd(1, text)
+}
+
+tty.emit-err = (text str) (ok bool) {
+    ok = tty.emit-fd(2, text)
+}
+
+tty.read-char = (fd i64) (value i64, ok bool) {
+    value = 0
+    ok = false
+    buffer []byte = with-len(1)
+    got = posix.read-some(fd.to-i32(), buffer)
+    got != 1 -> return
+    first = buffer[0]: {
+        ok -> it.to-i64()
+
+        -> return
+    }
+    value = first
+    ok = true
 }
 
 tty.erase-char = (fd i64) (ok bool) {

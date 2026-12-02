@@ -75,6 +75,7 @@ client.key-list = (key keys.private-key) (out []keys.private-key) {
     out.push(key)
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 client.default-user = () (out str) {
     out = os.getpwuid-name(os.getuid())
     out.len() > 0 -> return
@@ -85,6 +86,23 @@ client.default-user = () (out str) {
         -> ''
     }
     out = value
+}
+
+#{win-amd64, win-arm64}
+client.default-user = () (out str) {
+    raw = os.get-env('USERNAME')
+    out = raw: {
+        ok -> it
+
+        -> ''
+    }
+    out.len() > 0 -> return
+    raw = os.get-env('USER')
+    out = raw: {
+        ok -> it
+
+        -> ''
+    }
 }
 
 client.dial = (host str, port i64, timeout-ms i64) (out ?ssh-client) {

@@ -4,7 +4,7 @@
 
 每个 Release 同时发布两类产物：
 
-- **可执行文件**：6 平台二进制（`nossh-<os>-<arch>-v<版本>`），可用 `no install` 一行安装。
+- **可执行文件**：6 平台二进制（Linux / macOS / Windows 的 amd64 + arm64，`nossh-<os>-<arch>-v<版本>`），可用 `no install` 一行安装。
 - **预编译 AST 包**：平台无关的 `nossh-ast.zip`，可用 `no add` 作为依赖导入。
 
 ## 安装可执行文件
@@ -76,6 +76,7 @@ nossh -o ProxyJump=jump.example.com user@example.com
 支持的选项：`-p -l -i -o -L -R -D -s -J -N -n -T -t -4 -6 -v -q -V -h`。
 `-J` / `ProxyJump` 支持单个 `[user@]host[:port]` 跳板；跳板机上的 `direct-tcpip` 通道承载目标 SSH，
 `-o` 覆盖与主机密钥策略同样作用于跳板连接。逗号分隔的多跳配置会明确报错，而不是只连第一跳。
+原生 Windows 二进制支持 exec / shell / pty / 端口转发与 `ssh_config`，但不支持 `-J` / `ProxyJump`：Windows 没有 `fork(2)`，客户端会明确报错而不是静默忽略。
 
 主机密钥策略 `StrictHostKeyChecking` 支持 `yes` / `ask` / `accept-new` / `no`；
 非交互场景下未知主机会按 OpenSSH 的 `accept-new` 行为写入 `known_hosts`。

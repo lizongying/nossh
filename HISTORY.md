@@ -1,5 +1,13 @@
 # nossh Release History
 
+## v0.2.1
+
+- feat(win32): add native Windows amd64 and arm64 builds with Winsock and console adapters
+- refactor(io): split platform I/O seam so POSIX and Windows link only target-specific symbols
+- fix(cli): use Windows USERNAME and USERPROFILE defaults and report ProxyJump as unsupported
+- docs: document Windows platform support and the native ProxyJump limitation
+- ci: publish Windows amd64 and arm64 release assets
+
 ## v0.2.0
 
 - feat(cli): add ssh-compatible command line with ssh_config overrides and ssh-style exit codes

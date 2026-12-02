@@ -46,7 +46,25 @@ config.defaults = () (out ssh-config) {
     out.log-level = 'info'
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 config.home = () (out str) {
+    raw = os.get-env('HOME')
+    out = raw: {
+        ok -> it
+
+        -> ''
+    }
+}
+
+#{win-amd64, win-arm64}
+config.home = () (out str) {
+    raw = os.get-env('USERPROFILE')
+    out = raw: {
+        ok -> it
+
+        -> ''
+    }
+    out.len() > 0 -> return
     raw = os.get-env('HOME')
     out = raw: {
         ok -> it

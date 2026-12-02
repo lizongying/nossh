@@ -466,6 +466,7 @@ cli.check-host-key = (state cli-options, link ssh-client, cfg config.ssh-config)
 ; jump host, opens direct-tcpip to the real target, and reuses the forwarding
 ; multiplexer as a bidirectional pump between that channel and the socketpair
 ; handed back to the parent.
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 cli.jump-serve = (state cli-options, cfg config.ssh-config, relay-fd i32) {
     state.verbose -> {
         _ = tty.emit-err('nossh: proxy jump child started, relay fd ' - relay-fd.to-str() - '\n')
@@ -522,6 +523,7 @@ cli.jump-serve = (state cli-options, cfg config.ssh-config, relay-fd i32) {
 
 ; Creates the socketpair used as the target byte stream and forks the jump
 ; relay. The parent closes the child end and adopts the other end below.
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 cli.open-jump = (state cli-options, cfg config.ssh-config) (out ?i64, message str) {
     out = err('cli: cannot open proxy jump tunnel')
     message = ''
@@ -555,6 +557,16 @@ cli.open-jump = (state cli-options, cfg config.ssh-config) (out ?i64, message st
     }
     _ = posix.close-fd(far.to-i32())
     out = near
+}
+
+; Native Windows has no fork(2), so the POSIX relay cannot be started there.
+; Fail explicitly instead of pretending the jump succeeded.
+#{win-amd64, win-arm64}
+cli.open-jump = (state cli-options, cfg config.ssh-config) (out ?i64, message str) {
+    out = err('cli: proxy jump is not supported on native Windows')
+    message = 'proxy jump is not supported on native Windows (-J)'
+    _ = state
+    _ = cfg
 }
 
 ; Runs the connection: dial directly or adopt a ProxyJump tunnel, then do the

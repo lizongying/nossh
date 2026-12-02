@@ -1,6 +1,9 @@
 # nossh/src/ssh/limits
 
-; Portable POSIX socket and lifecycle wrappers. All connection I/O is nonblocking.
+; Portable I/O seam. Public entry points have identical signatures on POSIX
+; and Windows; only the implementations differ. All connection I/O is
+; nonblocking.
+
 POLL-IN i16 = 1
 POLL-OUT i16 = 4
 POLL-ERR i16 = 8
@@ -16,9 +19,14 @@ SIGPIPE = 13
 AF-UNIX = 1
 SOCK-STREAM = 1
 
-; C pollfd is exactly 8 bytes on the supported POSIX targets: i32 fd, i16
-; events, i16 revents. Nolang structs currently flatten integer fields to i64,
-; so the FFI record is encoded explicitly instead of using a false layout.
+; Windows equivalents.
+FIONBIO = 2147772030
+WSA-EINTR = 10004
+WSA-EWOULDBLOCK = 10035
+
+; C pollfd is exactly 8 bytes on POSIX targets: i32 fd, i16 events, i16
+; revents. Nolang structs flatten integer fields to i64, so the FFI record is
+; encoded explicitly instead of using a false layout.
 #{c}
 _poll = (fds *byte, nfds i32, timeout i32) (n i32)
 
@@ -58,6 +66,65 @@ _fork = () (pid i32)
 #{c}
 _waitpid = (pid i32, status *byte, options i32) (rc i32)
 
+; Windows FFI. Declarations are target-independent; only the matching wrapper
+; functions below call them, so unresolved POSIX/Win32 symbols never reach the
+; linker on the other platform.
+
+#{c}
+_select = (nfds i32, readfds *byte, writefds *byte, exceptfds *byte, timeout *byte) (n i32)
+
+#{c}
+_ioctlsocket = (fd i64, cmd i64, arg *byte) (rc i32)
+
+#{c}
+_WSAGetLastError = () (code i32)
+
+#{c}
+_closesocket = (fd i64) (rc i32)
+
+#{c}
+_rand-s = (value *byte) (rc i32)
+
+push-byte = (data []byte, value i64) {
+    data.push(value & 255)
+}
+
+push-u16-le = (data []byte, value i64) {
+    push-byte(data, value)
+    push-byte(data, value >> 8)
+}
+
+push-u32-le = (data []byte, value i64) {
+    push-u16-le(data, value)
+    push-u16-le(data, value >> 16)
+}
+
+push-u64-le = (data []byte, value i64) {
+    push-u32-le(data, value)
+    push-u32-le(data, value >> 32)
+}
+
+load-u64-le = (data []byte, offset i64) (out i64) {
+    low = data.load-le-u32(offset).to-i64()
+    high = data.load-le-u32(limits.add-i64(offset, 4)).to-i64()
+    out = low | (high << 32)
+}
+
+fd-set-has = (data []byte, fd i64) (yes bool) {
+    yes = false
+    count = data.load-le-u32(0).to-i64()
+    i <- [0..count): {
+        offset = limits.add-i64(4, limits.mul-i64(i, 8))
+        load-u64-le(data, offset) == fd -> {
+            yes = true
+            break
+        }
+    }
+}
+
+; ── POSIX implementations ──────────────────────────────────────────────
+
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 socket-pair = () (a i64, b i64, ok bool) {
     a = -1
     b = -1
@@ -70,10 +137,12 @@ socket-pair = () (a i64, b i64, ok bool) {
     ok = true
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 fork-process = () (out i64) {
     out = _fork().to-i64()
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 wait-process = (pid i64) {
     pid <= 0 -> return
     status []byte = with-len(4)
@@ -81,6 +150,7 @@ wait-process = (pid i64) {
     _ = rc
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 set-nonblock = (fd i32) (ok bool) {
     ok = false
     fd < 0 -> return
@@ -90,22 +160,7 @@ set-nonblock = (fd i32) (ok bool) {
     rc >= 0 -> ok = true
 }
 
-push-byte = (data []byte, value i64) {
-    data.push(value & 255)
-}
-
-push-u32-le = (data []byte, value i64) {
-    push-byte(data, value)
-    push-byte(data, value >> 8)
-    push-byte(data, value >> 16)
-    push-byte(data, value >> 24)
-}
-
-push-u16-le = (data []byte, value i64) {
-    push-byte(data, value)
-    push-byte(data, value >> 8)
-}
-
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 poll-one = (fd i32, events i16, timeout-ms i64) (n i64, mask i64) {
     n = -1
     mask = 0
@@ -119,6 +174,7 @@ poll-one = (fd i32, events i16, timeout-ms i64) (n i64, mask i64) {
     n > 0 -> mask = raw.load-le-u16(6).to-i64()
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 wait-poll = (fds []i32, events []i16, timeout-ms i64) (n i64, ready []i64) {
     n = -1
     ready = []
@@ -149,12 +205,14 @@ wait-poll = (fds []i32, events []i16, timeout-ms i64) (n i64, ready []i64) {
     }
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 wait-fd = (fd i32, events i16, timeout-ms i64) (mask i64) {
     mask = -1
     n, revents = poll-one(fd, events, timeout-ms)
     n > 0 -> mask = revents
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 send-some = (fd i32, data []byte) (n i64) {
     n = -1
     fd < 0 || data.len() == 0 -> return
@@ -164,6 +222,7 @@ send-some = (fd i32, data []byte) (n i64) {
     errno == EINTR || errno == EAGAIN-DARWIN || errno == EAGAIN-LINUX -> n = -2
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 recv-some = (fd i32, n i64) (out ?[]byte, status i64) {
     out = nil
     status = -1
@@ -187,6 +246,7 @@ recv-some = (fd i32, n i64) (out ?[]byte, status i64) {
 
 ; Plain descriptor write (pipes, terminals, files). `send` is socket-only, so
 ; stdout/stderr must go through write(2).
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 write-fd = (fd i32, data []byte) (ok bool) {
     ok = false
     fd < 0 -> return
@@ -209,18 +269,272 @@ write-fd = (fd i32, data []byte) (ok bool) {
     ok = true
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 read-some = (fd i32, data []byte) (n i64) {
     n = -1
     fd < 0 || data.len() == 0 -> return
     n = _read(fd, data as *byte, data.len())
 }
 
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
 getentropy-some = (data []byte) (n i64) {
     n = -1
     data.len() == 0 -> return
     rc = _getentropy(data as *byte, data.len())
     rc == 0 -> n = data.len()
 }
+
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
+close-fd = (fd i32) (ok bool) {
+    ok = false
+    fd < 0 -> return
+    rc = _close(fd)
+    rc == 0 -> ok = true
+}
+
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
+wipe-bytes = (data []byte) {
+    data.len() == 0 -> return
+    _explicit-bzero(data as *byte, data.len())
+}
+
+#{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
+ignore-sigpipe = () {
+    ignore = 1
+    previous = _signal(SIGPIPE, ignore as *byte)
+    _ = previous
+}
+
+; ── Windows implementations ────────────────────────────────────────────
+
+; Windows has no fork/socketpair. ProxyJump is rejected by cli.open-jump on
+; native Windows; these stubs exist to keep the seam signatures identical.
+#{win-amd64, win-arm64}
+socket-pair = () (a i64, b i64, ok bool) {
+    a = -1
+    b = -1
+    ok = false
+}
+
+#{win-amd64, win-arm64}
+fork-process = () (out i64) {
+    out = -1
+}
+
+#{win-amd64, win-arm64}
+wait-process = (pid i64) {
+    _ = pid
+}
+
+#{win-amd64, win-arm64}
+set-nonblock = (fd i32) (ok bool) {
+    ok = false
+    fd < 0 -> return
+    raw []byte = with-cap(4)
+    push-u32-le(raw, 1)
+    rc = _ioctlsocket(fd.to-i64(), FIONBIO, raw as *byte)
+    rc == 0 -> ok = true
+}
+
+#{win-amd64, win-arm64}
+wait-poll = (fds []i32, events []i16, timeout-ms i64) (n i64, ready []i64) {
+    n = -1
+    ready = []
+    count = fds.len()
+    count == 0 || count != events.len() || count > 4096 -> return
+
+    read-count = 0
+    write-count = 0
+    except-count = 0
+    i <- [0..count): {
+        fd = fds[i]: {
+            ok -> it
+
+            -> -1
+        }
+        mask = events[i]: {
+            ok -> it
+
+            -> 0
+        }
+        fd < 0 -> continue
+        mask & POLL-IN != 0 -> read-count = limits.add-i64(read-count, 1)
+        mask & POLL-OUT != 0 -> write-count = limits.add-i64(write-count, 1)
+        mask & (POLL-ERR | POLL-HUP | POLL-NVAL) != 0 -> except-count = limits.add-i64(except-count, 1)
+    }
+
+    read-set []byte = with-cap(limits.add-i64(4, limits.mul-i64(read-count, 8)))
+    write-set []byte = with-cap(limits.add-i64(4, limits.mul-i64(write-count, 8)))
+    except-set []byte = with-cap(limits.add-i64(4, limits.mul-i64(except-count, 8)))
+    push-u32-le(read-set, read-count)
+    push-u32-le(write-set, write-count)
+    push-u32-le(except-set, except-count)
+
+    i <- [0..count): {
+        fd = fds[i]: {
+            ok -> it
+
+            -> -1
+        }
+        mask = events[i]: {
+            ok -> it
+
+            -> 0
+        }
+        fd < 0 -> continue
+        mask & POLL-IN != 0 -> push-u64-le(read-set, fd.to-i64())
+        mask & POLL-OUT != 0 -> push-u64-le(write-set, fd.to-i64())
+        mask & (POLL-ERR | POLL-HUP | POLL-NVAL) != 0 -> push-u64-le(except-set, fd.to-i64())
+    }
+
+    wait []byte = with-cap(8)
+    wait-ms = timeout-ms
+    wait-ms < 0 -> wait-ms = 0
+    push-u32-le(wait, wait-ms / 1000)
+    push-u32-le(wait, (wait-ms % 1000) * 1000)
+
+    rc = _select(0, read-set as *byte, write-set as *byte, except-set as *byte, wait as *byte)
+    n = rc.to-i64()
+    n <= 0 -> return
+
+    i <- [0..count): {
+        fd = fds[i]: {
+            ok -> it
+
+            -> -1
+        }
+        mask = events[i]: {
+            ok -> it
+
+            -> 0
+        }
+        hit = false
+        fd >= 0 && mask & POLL-IN != 0 && fd-set-has(read-set, fd.to-i64()) -> hit = true
+        fd >= 0 && mask & POLL-OUT != 0 && fd-set-has(write-set, fd.to-i64()) -> hit = true
+        fd >= 0 && mask & (POLL-ERR | POLL-HUP | POLL-NVAL) != 0 && fd-set-has(except-set, fd.to-i64()) -> hit = true
+        hit -> ready.push(i)
+    }
+}
+
+#{win-amd64, win-arm64}
+wait-fd = (fd i32, events i16, timeout-ms i64) (mask i64) {
+    mask = -1
+    fds []i32 = []
+    masks []i16 = []
+    fds.push(fd)
+    masks.push(events)
+    n, ready = wait-poll(fds, masks, timeout-ms)
+    n > 0 && ready.len() > 0 -> mask = events.to-i64()
+}
+
+#{win-amd64, win-arm64}
+send-some = (fd i32, data []byte) (n i64) {
+    n = -1
+    fd < 0 || data.len() == 0 -> return
+    n = _send(fd, data as *byte, data.len(), 0)
+    n >= 0 -> return
+    code = _WSAGetLastError()
+    code == WSA-EINTR || code == WSA-EWOULDBLOCK -> n = -2
+}
+
+#{win-amd64, win-arm64}
+recv-some = (fd i32, n i64) (out ?[]byte, status i64) {
+    out = nil
+    status = -1
+    fd < 0 || n <= 0 || n > limits.MAX-READ-BUFFER -> return
+    buffer []byte = with-len(n)
+    got = _recv(fd, buffer as *byte, n, 0)
+    got > 0 -> {
+        data []byte = with-cap(got)
+        data.extend(buffer.slice(0, got))
+        out = data
+        status = got
+        return
+    }
+    got == 0 -> {
+        status = 0
+        return
+    }
+    code = _WSAGetLastError()
+    code == WSA-EINTR || code == WSA-EWOULDBLOCK -> status = -2
+}
+
+#{win-amd64, win-arm64}
+write-fd = (fd i32, data []byte) (ok bool) {
+    ok = false
+    fd < 0 -> return
+    data.len() == 0 -> {
+        ok = true
+        return
+    }
+    pos = 0
+    (pos < data.len()) {
+        chunk = data.slice(pos, data.len())
+        written = _write(fd, chunk as *byte, chunk.len())
+        written > 0 -> {
+            pos = limits.add-i64(pos, written)
+            continue
+        }
+        return
+    }
+    ok = true
+}
+
+#{win-amd64, win-arm64}
+read-some = (fd i32, data []byte) (n i64) {
+    n = -1
+    fd < 0 || data.len() == 0 -> return
+    n = _read(fd, data as *byte, data.len())
+}
+
+#{win-amd64, win-arm64}
+getentropy-some = (data []byte) (n i64) {
+    n = -1
+    data.len() == 0 -> return
+    pos = 0
+    (pos < data.len()) {
+        remaining = limits.sub-i64(data.len(), pos)
+        take = remaining < 4 ? remaining : 4
+        block []byte = with-len(4)
+        rc = _rand-s(block as *byte)
+        rc != 0 -> return
+        i <- [0..take): {
+            value = block[i]: {
+                ok -> it
+
+                -> 0
+            }
+            offset = limits.add-i64(pos, i)
+            data[offset]: {
+                ok -> it = value
+
+                -> _
+            }
+        }
+        pos = limits.add-i64(pos, take)
+    }
+    n = data.len()
+}
+
+#{win-amd64, win-arm64}
+close-fd = (fd i32) (ok bool) {
+    ok = false
+    fd < 0 -> return
+    rc = _closesocket(fd.to-i64())
+    rc == 0 -> ok = true
+}
+
+#{win-amd64, win-arm64}
+wipe-bytes = (data []byte) {
+    data.fill(0)
+}
+
+#{win-amd64, win-arm64}
+ignore-sigpipe = () {
+    _
+}
+
+; ── Shared high-level helpers ──────────────────────────────────────────
 
 write-all = (fd i32, data []byte, timeout-ms i64) (ok bool) {
     ok = false
@@ -331,22 +645,4 @@ read-line = (fd i32, max-len i64, timeout-ms i64) (out ?[]byte) {
         }
         line.push(value)
     }
-}
-
-close-fd = (fd i32) (ok bool) {
-    ok = false
-    fd < 0 -> return
-    rc = _close(fd)
-    rc == 0 -> ok = true
-}
-
-wipe-bytes = (data []byte) {
-    data.len() == 0 -> return
-    _explicit-bzero(data as *byte, data.len())
-}
-
-ignore-sigpipe = () {
-    ignore = 1
-    previous = _signal(SIGPIPE, ignore as *byte)
-    _ = previous
 }
