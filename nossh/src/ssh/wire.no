@@ -19,7 +19,7 @@ reader.done = () (yes bool) {
     yes = .remaining() == 0
 }
 
-reader.u8 = () (self, out ?byte) {
+reader.u8 = () (out ?byte) {
     out = err('wire: truncated byte')
     .remaining() < 1 -> return
     value = .data[.pos]: {
@@ -32,7 +32,7 @@ reader.u8 = () (self, out ?byte) {
     }
 }
 
-reader.u32 = () (self, out ?u32) {
+reader.u32 = () (out ?u32) {
     out = err('wire: truncated uint32')
     .remaining() < 4 -> return
     b0 = .data[.pos]: {
@@ -59,7 +59,7 @@ reader.u32 = () (self, out ?u32) {
     .pos = limits.add-i64(.pos, 4)
 }
 
-reader.u64 = () (self, out ?u64) {
+reader.u64 = () (out ?u64) {
     out = err('wire: truncated uint64')
     .remaining() < 8 -> return
     value u64 = 0
@@ -75,7 +75,7 @@ reader.u64 = () (self, out ?u64) {
     .pos = limits.add-i64(.pos, 8)
 }
 
-reader.bytes = (max-len i64) (self, out ?[]byte) {
+reader.bytes = (max-len i64) (out ?[]byte) {
     out = err('wire: invalid string')
     size ?= .u32()
     size > max-len -> {
@@ -103,7 +103,7 @@ reader.bytes = (max-len i64) (self, out ?[]byte) {
     out = data
 }
 
-reader.string = (max-len i64) (self, out ?str) {
+reader.string = (max-len i64) (out ?str) {
     out = err('wire: invalid string')
     raw ?= .bytes(max-len)
     converted = raw.to-str()
@@ -116,7 +116,7 @@ reader.string = (max-len i64) (self, out ?str) {
     out = text
 }
 
-reader.name-list = () (self, out ?[]str) {
+reader.name-list = () (out ?[]str) {
     out = err('wire: invalid name-list')
     raw ?= .bytes(MAX-NAME-LIST)
     raw.len() == 0 -> {
@@ -135,7 +135,7 @@ reader.name-list = () (self, out ?[]str) {
     out.len() > 1024 -> out = err('wire: too many names')
 }
 
-reader.mpint = () (self, out ?[]byte) {
+reader.mpint = () (out ?[]byte) {
     out = err('wire: invalid mpint')
     raw ?= .bytes(MAX-MPINT)
     raw.len() == 0 -> {

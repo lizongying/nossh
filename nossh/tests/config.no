@@ -133,7 +133,6 @@ expect-option = (pass i64) (out i64) {
 
 expect-known = (pass i64) (out i64) {
     out = pass
-
     ; CI checkouts do not always contain tmp/, so create the parent first.
     fs.is-dir('tmp') == false -> {
         _ = os.mkdir('tmp', 448)

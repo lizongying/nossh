@@ -28,7 +28,6 @@ main-fn = () {
                 print('TTY-RAW failed on terminal')
                 pass = 0
             }
-
             ! attached -> print('TTY-RAW skipped (no terminal)')
         }
     }
