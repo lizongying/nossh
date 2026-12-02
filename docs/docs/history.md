@@ -7,6 +7,12 @@ sidebar_position: 2
 本頁面收錄 nossh 各版本的發布紀錄，與倉庫根目錄的 `HISTORY.md` 保持一致。
 
 
+## v0.2.3
+
+- fix(ssh): revert explicit self results that broke OpenSSH private-key parsing under a fresh compiler cache
+- ci: restore JOBS=4 after identifying the self declarations, not the AST cache, as the root cause
+- test: verify all 15 tests pass with v0.4.49 on a clean AST cache on CI
+
 ## v0.2.2
 
 - feat(docs): add a bilingual Docusaurus site with a project homepage, introduction and usage guides
