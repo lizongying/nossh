@@ -325,7 +325,15 @@ forward.request-remote = (state mux, bind str, port i64) (out mux, assigned-port
     }
     out = forward.send(out, payload)
     out.status != 0 -> return
+    ; Bound the wait: a peer streaming GLOBAL-REQUEST/KEXINIT must not keep
+    ; this loop alive indefinitely.
+    deadline = limits.add-i64(time.now-ms(), limits.HANDSHAKE-TIMEOUT-MS)
     !! {
+        time.now-ms() >= deadline -> {
+            out.last-error = 'mux: remote forwarding request timed out'
+            out.status = -1
+            return
+        }
         out.state = transport.recv-packet(out.state)
         out.status = out.state.status
         out.last-error = out.state.last-error
@@ -390,7 +398,7 @@ forward.open-direct = (state mux, fd i32, host str, port i64) (out mux) {
         ok -> it
 
         -> {
-            posix.close-fd(fd)
+            out.status = -1
             return
         }
     }
@@ -403,11 +411,15 @@ forward.open-direct = (state mux, fd i32, host str, port i64) (out mux) {
     entry.consumed = 0
     entry.eof-out = false
     entry.connected = false
-    out = forward.add-channel(out, entry)
+
+    ; Send before registering the channel: on send failure there is no stale
+    ; channel entry. The caller retains ownership of fd and must close it.
     out = forward.send(out, payload)
     out.status != 0 -> {
         out.last-error = 'mux: direct-tcpip open failed'
+        return
     }
+    out = forward.add-channel(out, entry)
 }
 
 forward.socks-handshake = (state mux, fd i32) (out mux, ok bool) {
@@ -435,7 +447,8 @@ forward.socks-handshake = (state mux, fd i32) (out mux, ok bool) {
     reply []byte = with-cap(2)
     reply.push(5)
     reply.push(0)
-    posix.write-fd(fd, reply) -> ok = ok
+    ok = posix.write-fd(fd, reply)
+    ! ok -> return
     request-opt = posix.read-exact(fd, 4, 5000)
     request = request-opt: {
         ok -> it
@@ -545,15 +558,26 @@ forward.accept-forwarded = (state mux, open channel.channel-open) (out mux) {
     target-host = open.host
     target-port = open.port.to-i64()
     index = forward.remote-target(out, open.host, target-port)
-    index >= 0 -> {
-        mapping = out.remotes[index]: {
-            ok -> it
 
-            -> return
+    ; Only dial targets explicitly registered via -R. A server-supplied address
+    ; with no matching mapping must be rejected, otherwise the client becomes an
+    ; SSRF pivot into its own loopback/private network.
+    index < 0 -> {
+        failure-opt = channel.open-failure-payload(open.sender.to-i64(), channel.OPEN-ADMINISTRATIVELY-PROHIBITED, 'no such remote forwarding')
+        failure-opt: {
+            ok -> out = forward.send(out, it)
+
+            -> _
         }
-        target-host = mapping.host
-        target-port = mapping.target-port
+        return
     }
+    mapping = out.remotes[index]: {
+        ok -> it
+
+        -> return
+    }
+    target-host = mapping.host
+    target-port = mapping.target-port
     dial-opt = net.dial-timeout(target-host, target-port, 5000)
     connection net.conn
     dial-opt: {
@@ -835,6 +859,14 @@ forward.dispatch = (state mux, out-fd i32, err-fd i32) (out mux, event str) {
             ok -> it
 
             -> return
+        }
+        ; RFC 4254 §5.3: a received CLOSE must be answered before the local
+        ; channel is removed, otherwise the peer's channel hangs forever.
+        close-opt = channel.close-payload(item.remote-id)
+        close-opt: {
+            ok -> out = forward.send(out, it)
+
+            -> _
         }
         posix.close-fd(item.fd)
         out = forward.drop-channel(out, index)
@@ -1124,10 +1156,17 @@ forward.accept-listener = (state mux, fd i32) (out mux) {
     client-fd = connection.fd-of()
     _ = posix.set-nonblock(client-fd)
     entry.kind == MUX-LISTEN-KIND-SOCKS -> {
-        out, _ = forward.socks-handshake(out, client-fd)
+        handshake-ok bool
+        out, handshake-ok = forward.socks-handshake(out, client-fd)
+
+        ; On handshake failure nobody takes ownership of client-fd; close it here.
+        ! handshake-ok -> posix.close-fd(client-fd)
         return
     }
     out = forward.open-direct(out, client-fd, entry.host, entry.port)
+
+    ; open-direct leaves fd ownership with the caller on failure.
+    out.status != 0 -> posix.close-fd(client-fd)
 }
 
 forward.pump-channel = (state mux, fd i32) (out mux) {

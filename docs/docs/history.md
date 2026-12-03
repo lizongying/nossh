@@ -7,6 +7,19 @@ sidebar_position: 2
 本頁面收錄 nossh 各版本的發布紀錄，與倉庫根目錄的 `HISTORY.md` 保持一致。
 
 
+## v0.2.4
+
+- fix(kex): correct RFC 8332 EXT_INFO receive direction and server-sig-algs attribution
+- fix(auth): use matching rsa-sha2 algorithm names in signed publickey requests
+- fix(forward): reject unmatched forwarded-tcpip targets and close leaked descriptors
+- fix(forward): answer channel CLOSE before dropping local channels per RFC 4254
+- fix(config): carry seen keys across Include recursion to preserve first-value-wins
+- fix(known): write known_hosts atomically through a temp file and rename
+- fix(client): bound channel request and remote forwarding waits with a deadline
+- fix(cli): validate ports against the full 1..65535 range
+- test(auth): cover RFC 8332 signature algorithm mapping for RSA keys
+- refactor(ssh): remove unused debug helpers and dead constants
+
 ## v0.2.3
 
 - fix(ssh): revert explicit self results that broke OpenSSH private-key parsing under a fresh compiler cache

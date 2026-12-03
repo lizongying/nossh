@@ -702,7 +702,15 @@ client.session-request = (state ssh-session, payload []byte, want-reply bool) (o
         accepted = true
         return
     }
+    ; Bound the wait: a peer that keeps sending IGNORE/EXIT would otherwise
+    ; spin forever even though each individual recv-packet has its own timeout.
+    deadline = limits.add-i64(time.now-ms(), limits.HANDSHAKE-TIMEOUT-MS)
     !! {
+        time.now-ms() >= deadline -> {
+            out.last-error = 'client: channel request timed out'
+            out.status = -1
+            return
+        }
         out, event = client.dispatch(out, -1, -1)
         event == EVENT-ERROR -> return
         event == EVENT-CLOSE -> return

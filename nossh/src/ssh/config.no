@@ -349,11 +349,12 @@ config.apply = (state ssh-config, seen []str, keyword str, value str, host str, 
     applied -> out-seen.push(keyword)
 }
 
-config.parse-depth = (text str, target str, base ssh-config, depth i64) (out ssh-config) {
+config.parse-depth = (text str, target str, base ssh-config, depth i64, seen-in []str) (out ssh-config, out-seen []str) {
     out = base
+    out-seen = seen-in
     text.len() == 0 -> return
     depth > CFG-INCLUDE-DEPTH -> return
-    seen []str = []
+    seen []str = seen-in
     active = false
     lines = text.lines()
     line-index <- lines: {
@@ -385,7 +386,11 @@ config.parse-depth = (text str, target str, base ssh-config, depth i64) (out ssh
             active -> {
                 path = config.expand-home(config.expand-tokens(config.join-fields(fields, 1), target, out.port, out.user))
                 included = known.read(path)
-                included.len() > 0 -> out = config.parse-depth(included, target, out, limits.add-i64(depth, 1))
+                included.len() > 0 -> {
+                    next-seen []str = []
+                    out, next-seen = config.parse-depth(included, target, out, limits.add-i64(depth, 1), seen)
+                    seen = next-seen
+                }
             }
             continue
         }
@@ -393,11 +398,13 @@ config.parse-depth = (text str, target str, base ssh-config, depth i64) (out ssh
         value = config.join-fields(fields, 1)
         out, seen = config.apply(out, seen, keyword, value, target, out.port, out.user)
     }
+    out-seen = seen
 }
 
 config.parse = (text str, target str) (out ssh-config) {
     base = config.defaults()
-    out = config.parse-depth(text, target, base, 0)
+    empty-seen []str = []
+    out = config.parse-depth(text, target, base, 0, empty-seen)
 }
 
 config.load = (path str, target str) (out ssh-config) {

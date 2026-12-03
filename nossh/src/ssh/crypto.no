@@ -425,21 +425,6 @@ ctr-crypt = (key []byte, data []byte, state []byte) (out []byte) {
     }
 }
 
-peek-ctr-length = (key []byte, state []byte, first []byte) (out ?u32) {
-    out = err('crypto: invalid CTR packet header')
-    first.len() != 16 -> return
-    plain = ctr-crypt(key, first, state)
-    plain.len() != 16 -> return
-    length-opt, pos = wire.read-u32(plain, 0)
-    length = length-opt: {
-        ok -> it
-
-        -> return
-    }
-    pos != 4 -> return
-    out = length
-}
-
 ; OpenSSH EtM leaves the packet length plaintext, encrypts only the inner
 ; packet, and authenticates sequence || packet_length || ciphertext.
 seal-ctr = (key []byte, mac-key []byte, digest str, seq u64, packet-length u32, inner []byte, state []byte) (out ?[]byte, counter []byte) {

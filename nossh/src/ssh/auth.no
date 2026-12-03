@@ -364,7 +364,8 @@ server-publickey = (state transport, policy user-policy, req request, pos i64) (
             return
         }
     }
-    key-authorized(policy.authorized-keys, blob, algorithm) == false -> return
+    key-algorithm = request-key-algorithm(algorithm)
+    key-authorized(policy.authorized-keys, blob, key-algorithm) == false -> return
     ! signed-opt -> {
         pos == state.payload.len() -> {
             ok-payload = pk-ok-payload(algorithm, blob)
@@ -391,7 +392,7 @@ server-publickey = (state transport, policy user-policy, req request, pos i64) (
 
         -> return
     }
-    signature-algorithm-allowed(algorithm, sig-algorithm) == false -> return
+    signature-algorithm-allowed(key-algorithm, sig-algorithm) == false -> return
     public-opt = keys.decode-public(blob)
     public keys.public-key
     public-opt: {
@@ -736,6 +737,13 @@ client-signature-algorithm = (key keys.private-key) (out str) {
     key.algorithm == 'ssh-rsa' -> out = 'rsa-sha2-512'
 }
 
+; RFC 8332: a publickey request may name a signature algorithm (rsa-sha2-256/512)
+; instead of the key algorithm (ssh-rsa). Map it back for key lookup / policy.
+request-key-algorithm = (algorithm str) (out str) {
+    out = algorithm
+    algorithm == 'rsa-sha2-256' || algorithm == 'rsa-sha2-512' -> out = 'ssh-rsa'
+}
+
 client-publickey = (state transport, username str, key keys.private-key) (out transport, result i64, methods []str) {
     out = state
     result = 0
@@ -817,7 +825,10 @@ client-publickey = (state transport, username str, key keys.private-key) (out tr
         }
     }
     ! probe-allowed || out.status != 0 -> return
-    signed = signed-data(out.session-id, username, 'ssh-connection', algorithm, key.public-blob)
+
+    ; RFC 8332: the signed data and the signed request must use the same
+    ; algorithm name as the signature blob (rsa-sha2-*), not the probe name.
+    signed = signed-data(out.session-id, username, 'ssh-connection', signature-algorithm, key.public-blob)
     signature-opt = keys.sign-message-algorithm(key, signed, signature-algorithm)
     crypto.wipe(signed)
     signature []byte = []
@@ -830,7 +841,7 @@ client-publickey = (state transport, username str, key keys.private-key) (out tr
             return
         }
     }
-    request-opt = request-publickey-payload(username, algorithm, key.public-blob, signature)
+    request-opt = request-publickey-payload(username, signature-algorithm, key.public-blob, signature)
     request []byte = []
     request-opt: {
         ok -> request = it

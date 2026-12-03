@@ -718,7 +718,8 @@ transport.accept-ext-info = (state transport) (out transport) {
 
             -> return
         }
-        out.client == false && name == 'server-sig-algs' -> out.server-sig-algs = data
+        ; server-sig-algs is advertised by the server via EXT_INFO, so only the client records it.
+        out.client == true && name == 'server-sig-algs' -> out.server-sig-algs = data
     }
     pos != out.payload.len() -> return
     out.status = 0

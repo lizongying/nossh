@@ -85,12 +85,19 @@ known.append = (path str, key keys.public-key, host str, port i64) (ok bool) {
         existing.ends-with('\n') == false -> text = text - '\n'
         text = text - line - '\n'
     }
-    result = fs.write-str(path, text)
-    ok = result: {
+    ; Write to a temp file in the same directory then rename over the target.
+    ; POSIX rename is atomic, so an interrupted write cannot leave known_hosts
+    ; truncated. The 0700 parent directory (see ensure-dir) restricts access;
+    ; Nolang std has no chmod, so file mode cannot be set explicitly here.
+    tmp-path = path - '.tmp'
+    result = fs.write-str(tmp-path, text)
+    written = result: {
         ok -> it
 
         -> false
     }
+    ! written -> return
+    ok = fs.rename(tmp-path, path)
 }
 
 known.ensure-dir = () (ok bool) {

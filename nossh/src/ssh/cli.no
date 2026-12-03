@@ -242,9 +242,11 @@ cli.parse = (args []str) (out cli-options) {
                 parsed = value.to-i64()
                 parsed: {
                     ok -> {
-                        out.port = it
-                        out.port-set = true
-                        _
+                        it < 1 || it > 65535 -> out.error = 'invalid port: ' - value
+                        it >= 1 && it <= 65535 -> {
+                            out.port = it
+                            out.port-set = true
+                        }
                     }
 
                     -> out.error = 'invalid port: ' - value
@@ -265,9 +267,11 @@ cli.parse = (args []str) (out cli-options) {
             parsed = item.slice(2, item.len()).to-i64()
             parsed: {
                 ok -> {
-                    out.port = it
-                    out.port-set = true
-                    _
+                    it < 1 || it > 65535 -> out.error = 'invalid port: ' - item
+                    it >= 1 && it <= 65535 -> {
+                        out.port = it
+                        out.port-set = true
+                    }
                 }
 
                 -> out.error = 'invalid port: ' - item
@@ -803,7 +807,8 @@ cli.parse-forward = (spec str) (out forward-spec) {
         }
         out.host = third
     }
-    out.listen-port < 1 -> return
+    out.listen-port < 1 || out.listen-port > 65535 -> return
+    out.port != 0 && (out.port < 1 || out.port > 65535) -> return
     out.ok = true
 }
 
@@ -1044,25 +1049,4 @@ cli.run = () (out i64) {
     pipe = forward.run(pipe, 1, 2, -1)
     out = 0
     forward.leave(pipe)
-}
-
-cli.t1 = (state cli-options, cfg config.ssh-config) (out ?ssh-client, message str) {
-    out = err('x')
-    message = ''
-}
-
-cli.t2 = (state cli-options, cfg config.ssh-config) (out ?ssh-client, message str) {
-    out = err('x')
-    message = ''
-    link ssh-client
-    link-opt = client.dial(cfg.host-name, cfg.port, cfg.connect-timeout)
-    link-opt: {
-        ok -> {
-            link = it
-            _
-        }
-
-        -> return
-    }
-    out = link
 }

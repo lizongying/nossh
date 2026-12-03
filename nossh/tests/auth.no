@@ -399,6 +399,18 @@ main-fn = () {
         kbd-right.leave()
     }
 
+    ; RFC 8332: RSA signature-algorithm names must map back to the key algorithm.
+    rsa-key keys.private-key
+    rsa-key.algorithm = 'ssh-rsa'
+    auth.client-signature-algorithm(rsa-key) == 'rsa-sha2-512' -> pass = pass
+    auth.client-signature-algorithm(rsa-key) != 'rsa-sha2-512' -> pass = 0
+    auth.client-key-algorithm(rsa-key) == 'ssh-rsa' -> pass = pass
+    auth.request-key-algorithm('rsa-sha2-512') == 'ssh-rsa' -> pass = pass
+    auth.request-key-algorithm('rsa-sha2-256') == 'ssh-rsa' -> pass = pass
+    auth.request-key-algorithm('ssh-ed25519') == 'ssh-ed25519' -> pass = pass
+    auth.request-key-algorithm('ecdsa-sha2-nistp256') == 'ecdsa-sha2-nistp256' -> pass = pass
+    rsa-key.leave()
+
     key.leave()
     pass == 1 -> print('ALL TESTS PASSED')
     pass == 0 -> print('SOME TESTS FAILED')

@@ -523,11 +523,15 @@ complete-client = (state transport, host str, port i64, known-hosts str, local-i
     out.session-id = transport.own-bytes(session-id)
     out = transport.send-newkeys(out)
     out.status == 0 -> out = kex.install-client-out(out, selected, material)
+
+    ; RFC 8332: ext-info-s is advertised by the server, so the client SENDS EXT_INFO.
     out.status == 0 && initial && selected.ext-info-s -> out = transport.send-ext-info(out)
     out.status == 0 -> out = transport.recv-packet(out)
     out.status == 0 -> out = transport.accept-newkeys(out)
     out.status == 0 -> out = kex.install-client-in(out, selected, material)
-    out.status == 0 -> out = receive-ext-info(out, initial && selected.ext-info-s)
+
+    ; ext-info-c is advertised by the client, so the server sends EXT_INFO and the client receives it.
+    out.status == 0 -> out = receive-ext-info(out, initial && selected.ext-info-c)
     material.leave()
     local-key.leave()
 }
@@ -652,11 +656,15 @@ complete-server = (state transport, host keys.private-key, local-init []byte, re
     out = transport.send-packet(out, reply)
     out.status == 0 -> out = transport.send-newkeys(out)
     out.status == 0 -> out = kex.install-server-out(out, selected, material)
+
+    ; RFC 8332: ext-info-c is advertised by the client, so the server SENDS EXT_INFO.
     out.status == 0 && initial && selected.ext-info-c -> out = transport.send-ext-info(out)
     out.status == 0 -> out = transport.recv-packet(out)
     out.status == 0 -> out = transport.accept-newkeys(out)
     out.status == 0 -> out = kex.install-server-in(out, selected, material)
-    out.status == 0 -> out = receive-ext-info(out, initial && selected.ext-info-c)
+
+    ; ext-info-s is advertised by the server, so the client sends EXT_INFO and the server receives it.
+    out.status == 0 -> out = receive-ext-info(out, initial && selected.ext-info-s)
     material.leave()
     local-key.leave()
 }
