@@ -147,7 +147,6 @@ wait-process = (pid i64) {
     pid <= 0 -> return
     status []byte = with-len(4)
     rc = _waitpid(pid.to-i32(), status as *byte, 0)
-    _ = rc
 }
 
 #{linux-amd64, linux-arm64, mac-amd64, mac-arm64}
@@ -302,7 +301,6 @@ wipe-bytes = (data []byte) {
 ignore-sigpipe = () {
     ignore = 1
     previous = _signal(SIGPIPE, ignore as *byte)
-    _ = previous
 }
 
 ; ── Windows implementations ────────────────────────────────────────────
@@ -323,7 +321,6 @@ fork-process = () (out i64) {
 
 #{win-amd64, win-arm64}
 wait-process = (pid i64) {
-    _ = pid
 }
 
 #{win-amd64, win-arm64}

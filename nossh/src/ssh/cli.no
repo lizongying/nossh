@@ -569,8 +569,6 @@ cli.open-jump = (state cli-options, cfg config.ssh-config) (out ?i64, message st
 cli.open-jump = (state cli-options, cfg config.ssh-config) (out ?i64, message str) {
     out = err('cli: proxy jump is not supported on native Windows')
     message = 'proxy jump is not supported on native Windows (-J)'
-    _ = state
-    _ = cfg
 }
 
 ; Runs the connection: dial directly or adopt a ProxyJump tunnel, then do the

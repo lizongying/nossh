@@ -499,8 +499,6 @@ server-kbd = (state transport, policy user-policy, req request, pos i64) (out tr
     }
     transport.message-type(out) != MSG-INFO-RESPONSE -> return
     result = verify-kbd-response(policy, out.payload)
-    _ = language
-    _ = submethods
 }
 
 server-handle = (state transport, policies []user-policy) (out transport, info auth-result) {

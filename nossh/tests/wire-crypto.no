@@ -252,14 +252,19 @@ main-fn = () {
     crypto.constant-time-eq(decrypted, ctr-inner) == false -> pass = 0
     crypto.constant-time-eq(counter, open-counter) -> pass = pass
     crypto.constant-time-eq(counter, open-counter) == false -> pass = 0
-    bad-tag []byte = with-cap(tag.len())
-    first-tag = tag[0]: {
+    tag-bytes = tag: {
+        ok -> it
+
+        -> []
+    }
+    bad-tag []byte = with-cap(tag-bytes.len())
+    first-tag = tag-bytes[0]: {
         ok -> it
 
         -> 0
     }
     bad-tag.push(first-tag ^ 1)
-    bad-tag.extend(tag.slice(1, tag.len()))
+    bad-tag.extend(tag-bytes.slice(1, tag-bytes.len()))
     rejected = crypto.open-ctr(key, mac-key, 'hmac-sha2-256', 7, cipher, bad-tag, start-counter): {
         ok -> 1
 

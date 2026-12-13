@@ -150,7 +150,6 @@ expect-request = (pass i64) (out i64) {
     parsed.body.len() > 4 -> out = out
     parsed.body.len() <= 4 -> out = 0
     status-opt = channel.parse-exit-status(parsed.body.slice(4, parsed.body.len()))
-    _ = status-opt
     pty-opt = channel.pty-request-payload(9, 'xterm-256color', 120, 40, 0, 0)
     pty = pty-opt: {
         ok -> it

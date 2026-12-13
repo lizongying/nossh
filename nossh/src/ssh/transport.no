@@ -94,7 +94,7 @@ transport {
     leave
 }
 
-transport.leave = () {
+transport.leave = () (self) {
     crypto.wipe(.key-in)
     crypto.wipe(.iv-in)
     crypto.wipe(.mac-in)
@@ -267,10 +267,10 @@ transport.set-in-keys = (state transport, cipher str, key []byte, iv []byte, mac
         counter.len() != 16 -> return
         mac.len() != 32 && mac.len() != 64 -> return
     }
-    new-key = own-bytes(key)
-    new-iv = own-bytes(iv)
-    new-mac = own-bytes(mac)
-    new-counter = own-bytes(counter)
+    new-key = transport.own-bytes(key)
+    new-iv = transport.own-bytes(iv)
+    new-mac = transport.own-bytes(mac)
+    new-counter = transport.own-bytes(counter)
     crypto.wipe(out.key-in)
     crypto.wipe(out.iv-in)
     crypto.wipe(out.mac-in)
@@ -304,10 +304,10 @@ transport.set-out-keys = (state transport, cipher str, key []byte, iv []byte, ma
         counter.len() != 16 -> return
         mac.len() != 32 && mac.len() != 64 -> return
     }
-    new-key = own-bytes(key)
-    new-iv = own-bytes(iv)
-    new-mac = own-bytes(mac)
-    new-counter = own-bytes(counter)
+    new-key = transport.own-bytes(key)
+    new-iv = transport.own-bytes(iv)
+    new-mac = transport.own-bytes(mac)
+    new-counter = transport.own-bytes(counter)
     crypto.wipe(out.key-out)
     crypto.wipe(out.iv-out)
     crypto.wipe(out.mac-out)
@@ -628,7 +628,7 @@ transport.recv-packet = (state transport) (out transport) {
         out.last-error = 'transport: strict KEX message violation'
         return
     }
-    out.payload = own-bytes(payload)
+    out.payload = transport.own-bytes(payload)
     out.recv-seq = next-seq(out.recv-seq)
     out.rekey-bytes-in = limits.add-i64(out.rekey-bytes-in, wire-len)
     out.status = 0

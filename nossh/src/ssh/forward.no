@@ -443,7 +443,6 @@ forward.socks-handshake = (state mux, fd i32) (out mux, ok bool) {
     }
     version != 5 || count < 1 || count > 16 -> return
     methods-opt = posix.read-exact(fd, count, 5000)
-    _ = methods-opt
     reply []byte = with-cap(2)
     reply.push(5)
     reply.push(0)
@@ -645,7 +644,6 @@ forward.handle-channel-data = (state mux, id i64, data []byte, out-fd i32, err-f
         -> return
     }
     written = posix.write-fd(out.channels[index].fd, data)
-    _ = written
     item.consumed = limits.add-i64(item.consumed, data.len())
     item.consumed >= MUX-WINDOW-THRESHOLD -> {
         adjust-opt = channel.window-adjust-payload(item.remote-id, item.consumed)
@@ -1042,7 +1040,6 @@ forward.step = (state mux, out-fd i32, err-fd i32, stdin-fd i32) (out mux, runni
 
             -> continue
         }
-        _ = ch
         ch-fd = out.channels[i].fd
         readable = out.channels[i].connected && out.channels[i].window > 0
         readable -> {

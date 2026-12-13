@@ -292,7 +292,6 @@ parse-open-failure = (payload []byte) (out ?channel-failure) {
 
         -> return
     }
-    _ = pos
     out = result
 }
 
@@ -506,7 +505,6 @@ parse-data = (payload []byte) (out ?[]byte, next i64) {
     next = 0
     payload.len() < 9 || payload.len() > limits.MAX-PACKET -> return
     id-opt, pos = wire.read-u32(payload, 1)
-    _ = id-opt
     data-opt, after = read-blob(payload, pos, limits.MAX-CHANNEL-DATA)
     data = data-opt: {
         ok -> it
@@ -523,7 +521,6 @@ parse-extended-data = (payload []byte) (out ?[]byte, code i64, next i64) {
     next = 0
     payload.len() < 13 || payload.len() > limits.MAX-PACKET -> return
     id-opt, pos = wire.read-u32(payload, 1)
-    _ = id-opt
     code-opt, pos = wire.read-u32(payload, pos)
     code = code-opt: {
         ok -> it.to-i64()

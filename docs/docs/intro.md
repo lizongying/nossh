@@ -40,7 +40,7 @@ nossh -i ~/.ssh/id_ed25519 user@example.com 'uname -a'
 
 ## 编译器版本
 
-本仓库要求 Nolang 编译器 `v0.4.49`。安装编译器：
+本仓库要求 Nolang 编译器 `v0.4.60`。安装编译器：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/lizongying/nolang/main/install.sh | sh

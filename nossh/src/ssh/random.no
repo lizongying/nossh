@@ -49,7 +49,7 @@ drbg.leave = () {
     .value.fill(0)
 }
 
-drbg.update = (seed []byte) {
+drbg.update = (seed []byte) (self) {
     msg []byte = with-cap(limits.add-i64(limits.add-i64(.value.len(), seed.len()), 1))
     msg.extend(.value)
     msg.extend(seed)
@@ -71,7 +71,7 @@ drbg.update = (seed []byte) {
     }
 }
 
-drbg.init = () (ok bool) {
+drbg.init = () (self, ok bool) {
     ok = false
     .key = with-len(32)
     .key.fill(0)
@@ -87,7 +87,7 @@ drbg.init = () (ok bool) {
     ok = true
 }
 
-drbg.reseed = () (ok bool) {
+drbg.reseed = () (self, ok bool) {
     ok = false
     seed-opt = os-random(48)
     seed-opt: {
@@ -99,7 +99,7 @@ drbg.reseed = () (ok bool) {
     ok = true
 }
 
-drbg.generate = (n i64) (out ?[]byte) {
+drbg.generate = (n i64) (self, out ?[]byte) {
     out = err('random: invalid length')
     n <= 0 || n > MAX-RANDOM -> return
     .key.len() != 32 || .value.len() != 32 -> return

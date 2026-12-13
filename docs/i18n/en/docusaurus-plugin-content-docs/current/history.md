@@ -7,6 +7,15 @@ sidebar_position: 2
 This page collects nossh release records for each version, kept consistent with the root `HISTORY.md`.
 
 
+## v0.2.5
+
+- build: upgrade the pinned Nolang compiler from v0.4.49 to v0.4.60
+- refactor(no): declare explicit `(self)` results for receiver-mutating methods on buffer, random, transport and wire readers
+- fix(no): drop no-op `_ = ...` discards now rejected by the newer checker
+- fix(wire-crypto): unwrap the optional GCM tag before indexing or taking its length
+- chore(docs): update the compiler requirement in the Chinese and English intro pages
+- test: verify all 15 tests pass with v0.4.60
+
 ## v0.2.4
 
 - fix(kex): correct RFC 8332 EXT_INFO receive direction and server-sig-algs attribution

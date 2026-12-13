@@ -234,7 +234,7 @@ state-f = (words []u32, value u32) (out u32) {
     b = state-word(words, limits.add-i64(274, (value >> 16) & 255))
     c = state-word(words, limits.add-i64(530, (value >> 8) & 255))
     d = state-word(words, limits.add-i64(786, value & 255))
-    out = add-u32(add-u32(a, b) ^ c, d)
+    out = limits.add-u32(limits.add-u32(a, b) ^ c, d)
 }
 
 state-encipher = (words []u32, left u32, right u32) (out-left u32, out-right u32) {
@@ -493,7 +493,7 @@ bcrypt-pbkdf = (password []byte, salt []byte, key-len i64, rounds i64) (out ?[]b
             i = limits.add-i64(i, 1)
         }
         remaining = limits.sub-i64(remaining, written)
-        count = add-u32(count, 1)
+        count = limits.add-u32(count, 1)
         crypto.wipe(count-salt)
         crypto.wipe(salt-digest)
         crypto.wipe(accumulator)
