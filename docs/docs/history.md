@@ -7,6 +7,13 @@ sidebar_position: 2
 本頁面收錄 nossh 各版本的發布紀錄，與倉庫根目錄的 `HISTORY.md` 保持一致。
 
 
+## v0.2.6
+
+- build: bump the pinned Nolang compiler from v0.4.60 to v0.4.61
+- ci: fix the cold AST cache failure of `openssh-keys.no` via the compiler-side method-signature refresh in v0.4.61
+- chore(docs): update the compiler requirement in the Chinese and English intro pages
+- test: verify all 15 tests pass with a fresh AST cache under v0.4.61
+
 ## v0.2.5
 
 - build: upgrade the pinned Nolang compiler from v0.4.49 to v0.4.60

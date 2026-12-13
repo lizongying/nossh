@@ -42,7 +42,7 @@ See the [usage guide](./usage.md) for more commands and options.
 
 ## Compiler version
 
-This repository requires Nolang compiler `v0.4.60`. Install the compiler with:
+This repository requires Nolang compiler `v0.4.61`. Install the compiler with:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/lizongying/nolang/main/install.sh | sh

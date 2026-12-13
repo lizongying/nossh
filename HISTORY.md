@@ -1,5 +1,12 @@
 # nossh Release History
 
+## v0.2.6
+
+- build: bump the pinned Nolang compiler from v0.4.60 to v0.4.61
+- ci: fix the cold AST cache failure of `openssh-keys.no` via the compiler-side method-signature refresh in v0.4.61
+- chore(docs): update the compiler requirement in the Chinese and English intro pages
+- test: verify all 15 tests pass with a fresh AST cache under v0.4.61
+
 ## v0.2.5
 
 - build: upgrade the pinned Nolang compiler from v0.4.49 to v0.4.60
