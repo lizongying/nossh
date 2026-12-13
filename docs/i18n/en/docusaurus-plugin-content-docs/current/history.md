@@ -7,6 +7,10 @@ sidebar_position: 2
 This page collects nossh release records for each version, kept consistent with the root `HISTORY.md`.
 
 
+## v0.2.7
+
+- ci: deploy docs only on the `main` ref; tag pushes and PRs now build without deploying, since the `github-pages` environment rejects tag refs
+
 ## v0.2.6
 
 - build: bump the pinned Nolang compiler from v0.4.60 to v0.4.61
