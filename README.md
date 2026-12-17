@@ -48,7 +48,7 @@ no add nossh:v0.2.0@github.com/lizongying/nossh       # 指定版本
 若尚无 `no` 编译器（`install` / `add` 都依赖它）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lizongying/nolang/main/install.sh | sh
+curl -fsSL https://lizongying.github.io/nolang/install.sh | sh
 ```
 
 ## 用法

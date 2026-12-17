@@ -29,6 +29,5 @@ Thumbs.db
 .codex/
 
 # Local agent notes
-.agents/plans/
-.agents/specs/
+.agents
 tmp
