@@ -7,6 +7,13 @@ sidebar_position: 2
 本頁面收錄 nossh 各版本的發布紀錄，與倉庫根目錄的 `HISTORY.md` 保持一致。
 
 
+## v0.2.8
+
+- build: bump the pinned Nolang compiler from v0.4.61 to v0.4.78
+- fix(ssh): unify known_hosts write-result match arms to bool
+- chore: drop the vendored `.agents` tree from the repository
+- chore(docs): refresh the compiler install script URL
+
 ## v0.2.7
 
 - ci: deploy docs only on the `main` ref; tag pushes and PRs now build without deploying, since the `github-pages` environment rejects tag refs
