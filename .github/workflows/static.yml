@@ -1,13 +1,12 @@
 name: Deploy Docs to GitHub Pages
 
 # 构建并部署 nossh 文档站（https://lizongying.github.io/nossh/）。
-# main 分支 docs/** 改动会部署；tag push 与 PR 只做构建验证，不部署。
+# main 分支 push 不再触发构建（避免重复）；文档站改为手动 workflow_dispatch 部署。
+# tag push 与 PR 仍只做构建验证，不部署。
 # 原因：github-pages 环境保护规则只允许分支 ref，tag ref 会被拒绝
 # （见 https://github.com/lizongying/nossh/actions/runs/49066023178）。
 on:
   push:
-    branches:
-      - main
     tags:
       - 'v*'
     paths:

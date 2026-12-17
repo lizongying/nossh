@@ -6,8 +6,11 @@ name: Test
 # 把回归误报成测试失败（v0.4.48/49 修复了 owned 字段读取当 move 源时的 double-free；
 # v0.4.61 修复 fresh parse 的方法签名登记，消除冷 AST cache 下私钥解析的确定性失败）。
 # interop/ 需真实 sshd + 网络，不进 CI；test.no 是模板占位。
+# 触发策略：只在 tag push 与 PR 运行；push main 不重复构建（发布构建交给 release.yml）。
 on:
   push:
+    tags:
+      - 'v*'
   pull_request:
   workflow_dispatch:
 
