@@ -92,7 +92,7 @@ known.append = (path str, key keys.public-key, host str, port i64) (ok bool) {
     tmp-path = path - '.tmp'
     result = fs.write-str(tmp-path, text)
     written = result: {
-        ok -> it
+        ok -> true
 
         -> false
     }
